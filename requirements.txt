@@ -1,0 +1,7 @@
+yfinance
+pandas
+numpy
+PyYAML
+requests
+pyarrow
+scikit-learn

@@ -1,0 +1,31 @@
+# Local credentials and settings
+.env
+.env.*
+!.env.example
+/.aws/
+/.agents/
+/.claude/
+/.codex/
+/.vscode/
+/.idea/
+/watchlist.yaml
+/positions.csv
+/PROJECT_MEMORY.md
+
+# Local data, research reports, and caches
+/cache/
+/data/
+/reports/
+
+# Generated dashboards
+*_dashboard.html
+morning_briefing.html
+strategy_panel.html
+weekly_direction.html
+
+# Python and macOS noise
+/.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.DS_Store

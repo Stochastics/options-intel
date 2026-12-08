@@ -1,0 +1,10 @@
+# Copy to watchlist.yaml to customize the local scanner universe.
+tickers:
+  - symbol: AAPL
+    sector: Technology
+  - symbol: NVDA
+    sector: Semiconductors
+  - symbol: SPY
+    sector: ETF
+  - symbol: QQQ
+    sector: ETF
