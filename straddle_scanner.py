@@ -43,6 +43,7 @@ import pandas as pd
 import yfinance as yf
 
 from cache_utils import load_price, load_options, load_earnings, latest_cache_dir
+from scanner_v3_ui import build_lwc_data, render_straddle_html
 
 try:
     import yaml
@@ -138,7 +139,8 @@ def _load_yaml(path):
     if isinstance(data, list):
         entries = data
     elif isinstance(data, dict):
-        entries = data.get("tickers") or data.get("watchlist") or data.get("symbols") or []
+        root = data.get("options_bag") if isinstance(data.get("options_bag"), dict) else data
+        entries = root.get("tickers") or root.get("watchlist") or root.get("symbols") or []
     else:
         print(f"ERROR: Unrecognized YAML structure in {path}")
         sys.exit(1)
@@ -152,8 +154,11 @@ def _load_yaml(path):
                 item = {"symbol": sym}
                 if entry.get("sector"):
                     item["sector"] = entry["sector"]
-                if entry.get("notes"):
-                    item["notes"] = entry["notes"]
+                note = entry.get("notes") or entry.get("note")
+                if note:
+                    item["notes"] = str(note).strip()
+                if entry.get("risk_bucket"):
+                    item["risk_bucket"] = str(entry["risk_bucket"]).strip().lower()
                 items.append(item)
     return items
 
@@ -746,7 +751,7 @@ def fetch_and_analyze(watchlist_items, period="9mo", skip_iv=False,
                 df = yf.download(ticker, period=period, progress=False)
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.droplevel(1)
-            if len(df) < 60:
+            if len(df) < 20:
                 print("SKIP (insufficient data)")
                 continue
 
@@ -778,7 +783,7 @@ def fetch_and_analyze(watchlist_items, period="9mo", skip_iv=False,
 
             # ── RSI ──
             df["RSI_14"] = compute_rsi(close)
-            rsi_val = float(df["RSI_14"].iloc[-1])
+            rsi_val = float(df["RSI_14"].iloc[-1]) if np.isfinite(df["RSI_14"].iloc[-1]) else 50.0
 
             # ── Realized Vol ──
             rv_20 = compute_realized_vol(close, 20)
@@ -842,6 +847,9 @@ def fetch_and_analyze(watchlist_items, period="9mo", skip_iv=False,
 
             row = {
                 "ticker": ticker, "sector": sector, "notes": notes,
+                "risk_bucket": (item.get("risk_bucket") or "blue_chip").strip().lower(),
+                "bucket_label": "Medium Risk" if (item.get("risk_bucket") or "").strip().lower() == "medium_risk" else "Blue Chip",
+                "day_change_pct": round(((price / float(close.iloc[-2])) - 1.0) * 100.0, 2) if len(close) >= 2 and float(close.iloc[-2]) > 0 else None,
                 "price": price, "RSI_14": rsi_val,
                 "adx": round(adx_val, 1),
                 "adx_slope": round(adx_slope, 2),
@@ -868,32 +876,18 @@ def fetch_and_analyze(watchlist_items, period="9mo", skip_iv=False,
             row["score"] = straddle_score(row)
             results.append(row)
 
-            # ── Chart data ──
-            cdf = df.tail(150).copy()
-            chart_data[ticker] = {
-                "dates": [d.strftime("%Y-%m-%d") for d in cdf.index],
-                "open": [round(float(x), 2) for x in cdf["Open"]],
-                "high": [round(float(x), 2) for x in cdf["High"]],
-                "low": [round(float(x), 2) for x in cdf["Low"]],
-                "close": [round(float(x), 2) for x in cdf["Close"]],
-                "volume": [int(x) for x in cdf["Volume"]],
-                "rsi": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["RSI_14"]],
-                "adx": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["ADX"]],
-                "bb_upper": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["BB_upper"]],
-                "bb_lower": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["BB_lower"]],
-                "bb_ma": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["BB_ma"]],
-                "tenkan": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["tenkan"]],
-                "kijun": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["kijun"]],
-                "senkou_a": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["senkou_a"]],
-                "senkou_b": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["senkou_b"]],
-                "ma20": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["MA_20"]],
-                "ma50": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["MA_50"]],
-                "fib_levels": {k: round(v, 2) for k, v in fib_levels.items()},
-                "score": row["score"], "iv": iv,
-                "trade": trade,
-                "earnings_dte": earnings_dte,
-                "earnings_date": earnings_date,
-            }
+            # ── Chart data (Lightweight Charts v3) ──
+            chart_data[ticker] = build_lwc_data(
+                df,
+                max_bars=260,
+                line_cols={
+                    "ma20": "MA_20",
+                    "ma50": "MA_50",
+                    "bb_upper": "BB_upper",
+                    "bb_mid": "BB_ma",
+                    "bb_lower": "BB_lower",
+                },
+            )
 
             iv_s = f"IV:{iv:.0f}%" if iv else "IV:—"
             ivr_s = f"IVR:{ivr_val:.0f}" if ivr_val is not None else "IVR:—"
@@ -912,432 +906,7 @@ def fetch_and_analyze(watchlist_items, period="9mo", skip_iv=False,
 # ═══════════════════════════════════════════════════════════════════════════
 
 def generate_html(results, chart_data):
-    table_json = json.dumps([{
-        "ticker": r["ticker"], "sector": r.get("sector", ""),
-        "notes": r.get("notes", ""),
-        "price": round(r["price"], 2), "score": r["score"],
-        "adx": r["adx"],
-        "adxSlope": r["adx_slope"],
-        "bbWidth": r["bb_width"],
-        "bbPctile": r["bb_width_pctile"],
-        "rsi": round(r["RSI_14"], 1),
-        "rv20": r["realized_vol_20"],
-        "avgMove": r["avg_abs_move_20d"],
-        "volSurge": r["vol_surge"],
-        "atrPct": r["atr_pct"],
-        "iv": r["iv"],
-        "ivRank": r["iv_rank"],
-        "ivPctile": r["iv_pctile"],
-        "ivRvRatio": r["iv_rv_ratio"],
-        "ivNear": r.get("iv_near"),
-        "ivFar": r.get("iv_far"),
-        "ivTermRatio": r.get("iv_term_ratio"),
-        "trade": r.get("trade"),
-        "bePct": r.get("be_pct"),
-        "histVsImplied": r.get("hist_vs_implied"),
-        "earningsDte": r.get("earnings_dte"),
-        "earningsDate": r.get("earnings_date"),
-    } for r in results])
-
-    charts_json = json.dumps(chart_data)
-
-    html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Long Straddle Scanner v1</title>
-<style>
-  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap');
-  :root {{
-    --bg: #0a0a0f; --surface: #12121a; --surface2: #1a1a26;
-    --border: #2a2a3a; --text: #e0e0e8; --text-dim: #7a7a8e;
-    --green: #00e676; --green-dim: #00e67633;
-    --red: #ff5252; --red-dim: #ff525233;
-    --amber: #ffab40; --amber-dim: #ffab4033;
-    --blue: #448aff; --purple: #b388ff; --cyan: #18ffff;
-    --orange: #ff6d00; --orange-dim: #ff6d0033;
-  }}
-  * {{ margin:0; padding:0; box-sizing:border-box; }}
-  body {{ background:var(--bg); color:var(--text); font-family:'JetBrains Mono',monospace; font-size:13px; overflow-x:hidden; }}
-
-  .header {{ padding:12px 20px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; background:var(--surface); flex-wrap:wrap; gap:8px; }}
-  .header h1 {{ font-family:'Space Grotesk',sans-serif; font-size:18px; font-weight:700; color:var(--orange); letter-spacing:-0.5px; }}
-  .header .subtitle {{ font-size:11px; color:var(--text-dim); margin-left:10px; }}
-  .header .meta {{ color:var(--text-dim); font-size:11px; }}
-
-  .layout {{ display:grid; grid-template-columns:780px 1fr; height:calc(100vh - 60px); }}
-
-  .table-panel {{ border-right:1px solid var(--border); overflow-y:auto; display:flex; flex-direction:column; }}
-  .table-panel::-webkit-scrollbar {{ width:4px; }}
-  .table-panel::-webkit-scrollbar-thumb {{ background:var(--border); border-radius:2px; }}
-
-  .filter-bar {{ position:sticky; top:0; z-index:10; background:var(--surface); padding:7px 10px; border-bottom:1px solid var(--border); display:flex; gap:5px; align-items:center; flex-wrap:wrap; }}
-  .filter-bar input[type="text"] {{ width:110px; background:var(--bg); border:1px solid var(--border); color:var(--text); padding:4px 7px; border-radius:4px; font-family:inherit; font-size:11px; outline:none; }}
-  .filter-bar input[type="text"]:focus {{ border-color:var(--orange); }}
-  .range-filter {{ display:flex; align-items:center; gap:2px; font-size:10px; color:var(--text-dim); }}
-  .range-filter input[type="number"] {{ width:52px; background:var(--bg); border:1px solid var(--border); color:var(--text); padding:4px 4px; border-radius:3px; font-family:inherit; font-size:11px; outline:none; -moz-appearance:textfield; }}
-  .range-filter input[type="number"]::-webkit-outer-spin-button,
-  .range-filter input[type="number"]::-webkit-inner-spin-button {{ -webkit-appearance:none; }}
-  .range-filter input:focus {{ border-color:var(--orange); }}
-  .filter-btn {{ background:var(--surface2); border:1px solid var(--border); color:var(--text-dim); padding:4px 7px; border-radius:4px; cursor:pointer; font-family:inherit; font-size:10px; white-space:nowrap; }}
-  .filter-btn:hover {{ color:var(--text); border-color:var(--text-dim); }}
-  .filter-btn.active {{ color:var(--orange); border-color:var(--orange); }}
-  .filter-sep {{ width:1px; height:18px; background:var(--border); }}
-
-  table {{ width:100%; border-collapse:collapse; }}
-  thead th {{ position:sticky; top:38px; background:var(--surface); padding:5px 5px; text-align:left; font-size:9px; font-weight:600; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.5px; border-bottom:1px solid var(--border); cursor:pointer; user-select:none; white-space:nowrap; }}
-  thead th:hover {{ color:var(--text); }}
-  thead th.sorted {{ color:var(--orange); }}
-  tbody tr {{ border-bottom:1px solid var(--border); cursor:pointer; transition:background 0.15s; }}
-  tbody tr:hover {{ background:var(--surface2); }}
-  tbody tr.selected {{ background:var(--orange-dim); }}
-  td {{ padding:5px 5px; white-space:nowrap; font-size:11px; }}
-  td.ticker-cell {{ font-weight:600; color:var(--text); font-size:12px; }}
-  td.num {{ text-align:right; font-variant-numeric:tabular-nums; }}
-
-  .score-bar {{ display:inline-flex; align-items:center; gap:4px; }}
-  .score-bar .bar {{ width:30px; height:5px; background:var(--surface2); border-radius:3px; overflow:hidden; }}
-  .score-bar .bar .fill {{ height:100%; border-radius:3px; }}
-  .pill {{ padding:2px 5px; border-radius:3px; font-size:9px; font-weight:600; }}
-  .pill-green {{ background:var(--green-dim); color:var(--green); }}
-  .pill-red {{ background:var(--red-dim); color:var(--red); }}
-  .pill-amber {{ background:var(--amber-dim); color:var(--amber); }}
-  .pill-orange {{ background:var(--orange-dim); color:var(--orange); }}
-
-  .chart-panel {{ display:flex; flex-direction:column; overflow:hidden; }}
-  .chart-header {{ padding:10px 20px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; background:var(--surface); }}
-  .chart-ticker {{ font-family:'Space Grotesk',sans-serif; font-size:22px; font-weight:700; }}
-  .chart-price {{ font-size:18px; margin-left:12px; color:var(--text-dim); }}
-  .chart-nav {{ display:flex; gap:8px; }}
-  .chart-nav button {{ background:var(--surface2); border:1px solid var(--border); color:var(--text); padding:6px 14px; border-radius:4px; cursor:pointer; font-family:inherit; font-size:12px; font-weight:500; }}
-  .chart-nav button:hover {{ border-color:var(--orange); color:var(--orange); }}
-  .chart-stats {{ display:flex; gap:12px; padding:7px 20px; border-bottom:1px solid var(--border); background:var(--surface); flex-wrap:wrap; }}
-  .stat-item {{ display:flex; flex-direction:column; gap:0; }}
-  .stat-label {{ font-size:8px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.5px; }}
-  .stat-value {{ font-size:13px; font-weight:600; }}
-  .chart-area {{ flex:1; position:relative; overflow:hidden; }}
-  canvas {{ display:block; width:100%; height:100%; }}
-  .chart-legend {{ padding:7px 20px; border-top:1px solid var(--border); display:flex; gap:16px; flex-wrap:wrap; font-size:10px; color:var(--text-dim); background:var(--surface); }}
-  .legend-item {{ display:flex; align-items:center; gap:4px; cursor:pointer; opacity:0.8; }}
-  .legend-item:hover {{ opacity:1; }}
-  .legend-item.disabled {{ opacity:0.3; }}
-  .legend-dot {{ width:8px; height:8px; border-radius:2px; }}
-  .empty-state {{ display:flex; align-items:center; justify-content:center; height:100%; color:var(--text-dim); font-size:14px; flex-direction:column; gap:8px; }}
-  .empty-state .arrow {{ font-size:24px; }}
-  .keyboard-hint {{ position:fixed; bottom:10px; right:14px; background:var(--surface); border:1px solid var(--border); border-radius:6px; padding:5px 10px; font-size:10px; color:var(--text-dim); display:flex; gap:12px; z-index:100; }}
-  .keyboard-hint kbd {{ background:var(--surface2); padding:1px 5px; border-radius:3px; border:1px solid var(--border); font-family:inherit; font-size:10px; }}
-</style>
-</head>
-<body>
-
-<div class="header">
-  <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
-    <h1>LONG STRADDLE SCANNER</h1>
-    <span class="subtitle">Buy cheap vol &mdash; profit from IV spike or big move</span>
-  </div>
-  <div class="meta">Generated {datetime.now().strftime("%Y-%m-%d %H:%M")} &middot; <span id="tickerCount"></span> tickers</div>
-</div>
-
-<div class="layout">
-  <div class="table-panel">
-    <div class="filter-bar">
-      <input type="text" id="searchInput" placeholder="Search...">
-      <div class="filter-sep"></div>
-      <div class="range-filter">
-        <span>$</span>
-        <input type="number" id="priceMin" placeholder="Min">
-        <span>&ndash;</span>
-        <input type="number" id="priceMax" placeholder="Max">
-      </div>
-      <div class="filter-sep"></div>
-      <button class="filter-btn" id="topBtn" onclick="toggleFilter('top10')">Top 10</button>
-      <button class="filter-btn" id="lowIvrBtn" onclick="toggleFilter('lowivr')" title="IV Rank < 25">Low IVR</button>
-      <button class="filter-btn" id="squeezeBtn" onclick="toggleFilter('squeeze')" title="BB width bottom 20%">BB Squeeze</button>
-      <button class="filter-btn" id="ernBtn" onclick="toggleFilter('preern')" title="Earnings in 7-30 days">Pre-Earnings</button>
-      <button class="filter-btn" id="richBtn" onclick="toggleFilter('rich')" title="Score >= 70">Rich Setup</button>
-    </div>
-    <table>
-      <thead><tr>
-        <th onclick="sortTable('ticker')">Ticker</th>
-        <th onclick="sortTable('score')" class="sorted">Score</th>
-        <th onclick="sortTable('price')">Price</th>
-        <th onclick="sortTable('iv')" title="Implied Volatility %">IV%</th>
-        <th onclick="sortTable('ivRank')" title="IV Rank (lower = cheaper)">IVR</th>
-        <th onclick="sortTable('ivPctile')" title="IV Percentile in 1yr range">IV%ile</th>
-        <th onclick="sortTable('ivRvRatio')" title="IV / Realized Vol (lower = cheap)">IV/RV</th>
-        <th onclick="sortTable('bbWidth')" title="Bollinger Band Width">BBW</th>
-        <th onclick="sortTable('adx')" title="Average Directional Index">ADX</th>
-        <th onclick="sortTable('avgMove')" title="Avg 20d absolute move">Move</th>
-        <th onclick="sortTable('bePct')" title="Straddle breakeven %">BE%</th>
-        <th onclick="sortTable('earningsDte')" title="Days until earnings">ERN</th>
-      </tr></thead>
-      <tbody id="tableBody"></tbody>
-    </table>
-  </div>
-
-  <div class="chart-panel">
-    <div class="chart-header" id="chartHeader" style="display:none;">
-      <div style="display:flex;align-items:baseline;">
-        <span class="chart-ticker" id="chartTicker"></span>
-        <span class="chart-price" id="chartPrice"></span>
-      </div>
-      <div class="chart-nav">
-        <button onclick="prevTicker()">&#9664; Prev</button>
-        <button onclick="nextTicker()">Next &#9654;</button>
-      </div>
-    </div>
-    <div class="chart-stats" id="chartStats" style="display:none;"></div>
-    <div class="chart-area" id="chartArea">
-      <div class="empty-state" id="emptyState">
-        <div class="arrow">&larr;</div>
-        <div>Select a ticker to view chart</div>
-        <div style="font-size:11px;">Arrow keys to navigate</div>
-      </div>
-      <canvas id="mainChart" style="display:none;"></canvas>
-    </div>
-    <div class="chart-legend" id="chartLegend" style="display:none;">
-      <div class="legend-item" data-layer="bb" onclick="toggleLayer('bb')"><div class="legend-dot" style="background:var(--orange);"></div>Bollinger Bands</div>
-      <div class="legend-item" data-layer="ichimoku" onclick="toggleLayer('ichimoku')"><div class="legend-dot" style="background:var(--cyan);"></div>Ichimoku</div>
-      <div class="legend-item" data-layer="fib" onclick="toggleLayer('fib')"><div class="legend-dot" style="background:var(--amber);"></div>Fibs</div>
-      <div class="legend-item" data-layer="ma" onclick="toggleLayer('ma')"><div class="legend-dot" style="background:var(--purple);"></div>MAs</div>
-      <div class="legend-item" data-layer="volume" onclick="toggleLayer('volume')"><div class="legend-dot" style="background:var(--blue);opacity:0.5;"></div>Vol</div>
-      <div class="legend-item" data-layer="straddle" onclick="toggleLayer('straddle')"><div class="legend-dot" style="background:var(--orange);"></div>Straddle BEs</div>
-    </div>
-  </div>
-</div>
-
-<div class="keyboard-hint">
-  <span><kbd>&uarr;</kbd><kbd>&darr;</kbd> Navigate</span>
-  <span><kbd>Enter</kbd> Select</span>
-</div>
-
-<script>
-const tableData = {table_json};
-const chartData = {charts_json};
-
-let sortCol='score', sortDir=-1, selectedTicker=null, selectedIdx=-1;
-let activeFilters=new Set(), filteredData=[...tableData];
-let layers={{bb:true,ichimoku:false,fib:true,ma:true,volume:true,straddle:true}};
-
-document.getElementById('tickerCount').textContent = tableData.length;
-
-function getFilters() {{
-  return {{
-    search: document.getElementById('searchInput').value.toUpperCase(),
-    priceMin: parseFloat(document.getElementById('priceMin').value) || null,
-    priceMax: parseFloat(document.getElementById('priceMax').value) || null,
-  }};
-}}
-
-function applyFilters(data) {{
-  const f = getFilters();
-  if (f.search) data = data.filter(r => r.ticker.includes(f.search) || (r.sector||'').toUpperCase().includes(f.search));
-  if (f.priceMin !== null) data = data.filter(r => r.price >= f.priceMin);
-  if (f.priceMax !== null) data = data.filter(r => r.price <= f.priceMax);
-  if (activeFilters.has('lowivr')) data = data.filter(r => r.ivRank !== null && r.ivRank < 25);
-  if (activeFilters.has('squeeze')) data = data.filter(r => r.bbPctile < 20);
-  if (activeFilters.has('preern')) data = data.filter(r => r.earningsDte !== null && r.earningsDte !== undefined && r.earningsDte >= 7 && r.earningsDte <= 30);
-  if (activeFilters.has('rich')) data = data.filter(r => r.score >= 70);
-  data.sort((a,b) => {{ let av=a[sortCol]??-9999, bv=b[sortCol]??-9999; return (av>bv?1:av<bv?-1:0)*sortDir; }});
-  if (activeFilters.has('top10')) data = data.slice(0,10);
-  return data;
-}}
-
-function ivrColor(v) {{ if(v===null) return 'var(--text-dim)'; return v < 20 ? 'var(--green)' : v < 35 ? 'var(--orange)' : v < 50 ? 'var(--amber)' : 'var(--red)'; }}
-function ivrvColor(v) {{ if(v===null) return 'var(--text-dim)'; return v < 0.85 ? 'var(--green)' : v < 1.0 ? 'var(--orange)' : v < 1.2 ? 'var(--amber)' : 'var(--red)'; }}
-
-function renderTable() {{
-  filteredData = applyFilters([...tableData]);
-  document.getElementById('tableBody').innerHTML = filteredData.map((r,i) => {{
-    const ernCol = r.earningsDte===null||r.earningsDte===undefined?'var(--text-dim)':r.earningsDte<=7?'var(--amber)':r.earningsDte<=21?'var(--green)':r.earningsDte<=30?'var(--orange)':'var(--text-dim)';
-    const ernTxt = r.earningsDte===null||r.earningsDte===undefined?'—':(r.earningsDte<=21&&r.earningsDte>=7?'★ ':'')+r.earningsDte+'d';
-    const ernTitle = r.earningsDate?'Next earnings: '+r.earningsDate:'No earnings date';
-    return `
-    <tr class="${{r.ticker===selectedTicker?'selected':''}}" onclick="selectTicker('${{r.ticker}}',${{i}})" id="row-${{r.ticker}}">
-      <td class="ticker-cell">${{r.ticker}}${{r.sector?'<br><span style="font-size:8px;color:var(--text-dim);font-weight:400">'+r.sector+'</span>':''}}</td>
-      <td class="num"><div class="score-bar"><span>${{r.score}}</span><div class="bar"><div class="fill" style="width:${{r.score}}%;background:${{r.score>=70?'var(--green)':r.score>=50?'var(--amber)':'var(--red)'}}"></div></div></div></td>
-      <td class="num">${{r.price.toFixed(2)}}</td>
-      <td class="num" style="color:${{r.iv===null?'var(--text-dim)':'var(--text)'}}">${{r.iv!==null?r.iv.toFixed(0)+'%':'—'}}</td>
-      <td class="num" style="color:${{ivrColor(r.ivRank)}}">${{r.ivRank!==null?r.ivRank.toFixed(0):'—'}}</td>
-      <td class="num" style="color:${{ivrColor(r.ivPctile)}}">${{r.ivPctile!==null?r.ivPctile.toFixed(0):'—'}}</td>
-      <td class="num" style="color:${{ivrvColor(r.ivRvRatio)}}">${{r.ivRvRatio!==null?r.ivRvRatio.toFixed(2)+'x':'—'}}</td>
-      <td class="num" title="BB width percentile: ${{r.bbPctile!==null?r.bbPctile.toFixed(0):'?'}}%">${{r.bbWidth.toFixed(1)}}</td>
-      <td class="num" style="color:${{r.adx<20?'var(--green)':r.adx<30?'var(--amber)':'var(--orange)'}}">${{r.adx.toFixed(1)}}</td>
-      <td class="num" style="color:${{r.avgMove===null?'var(--text-dim)':r.avgMove>5?'var(--green)':r.avgMove>3?'var(--amber)':'var(--text-dim)'}}">${{r.avgMove!==null?r.avgMove.toFixed(1)+'%':'—'}}</td>
-      <td class="num" style="color:${{r.bePct===null?'var(--text-dim)':r.bePct<5?'var(--green)':r.bePct<8?'var(--amber)':'var(--red)'}}">${{r.bePct!==null?r.bePct.toFixed(1)+'%':'—'}}</td>
-      <td class="num" style="color:${{ernCol}}" title="${{ernTitle}}">${{ernTxt}}</td>
-    </tr>
-  `;}}).join('');
-}}
-
-function sortTable(col) {{
-  if (sortCol===col) sortDir*=-1; else {{ sortCol=col; sortDir=col==='ticker'?1:(col==='ivRank'||col==='ivPctile'||col==='ivRvRatio'||col==='bePct'||col==='adx'||col==='bbWidth'?1:-1); }}
-  document.querySelectorAll('th').forEach(t=>t.classList.remove('sorted'));
-  event.target.classList.add('sorted');
-  renderTable();
-}}
-
-function toggleFilter(name) {{
-  activeFilters.has(name)?activeFilters.delete(name):activeFilters.add(name);
-  document.getElementById('topBtn').classList.toggle('active',activeFilters.has('top10'));
-  document.getElementById('lowIvrBtn').classList.toggle('active',activeFilters.has('lowivr'));
-  document.getElementById('squeezeBtn').classList.toggle('active',activeFilters.has('squeeze'));
-  document.getElementById('ernBtn').classList.toggle('active',activeFilters.has('preern'));
-  document.getElementById('richBtn').classList.toggle('active',activeFilters.has('rich'));
-  renderTable();
-}}
-
-['searchInput','priceMin','priceMax'].forEach(id=>document.getElementById(id).addEventListener('input',renderTable));
-
-function selectTicker(t,i){{ selectedTicker=t; selectedIdx=i; renderTable(); drawChart(t); }}
-function prevTicker(){{ if(!filteredData.length)return; selectedIdx=(selectedIdx-1+filteredData.length)%filteredData.length; selectTicker(filteredData[selectedIdx].ticker,selectedIdx); document.getElementById('row-'+filteredData[selectedIdx].ticker)?.scrollIntoView({{block:'nearest'}}); }}
-function nextTicker(){{ if(!filteredData.length)return; selectedIdx=(selectedIdx+1)%filteredData.length; selectTicker(filteredData[selectedIdx].ticker,selectedIdx); document.getElementById('row-'+filteredData[selectedIdx].ticker)?.scrollIntoView({{block:'nearest'}}); }}
-function toggleLayer(l){{ layers[l]=!layers[l]; document.querySelector(`[data-layer="${{l}}"]`).classList.toggle('disabled',!layers[l]); if(selectedTicker)drawChart(selectedTicker); }}
-
-function drawChart(ticker) {{
-  const d=chartData[ticker]; if(!d) return;
-  const info=tableData.find(r=>r.ticker===ticker);
-  document.getElementById('chartHeader').style.display='flex';
-  document.getElementById('chartStats').style.display='flex';
-  document.getElementById('chartLegend').style.display='flex';
-  document.getElementById('emptyState').style.display='none';
-  const canvas=document.getElementById('mainChart'); canvas.style.display='block';
-  document.getElementById('chartTicker').textContent=ticker;
-  document.getElementById('chartTicker').style.color=info.score>=70?'var(--green)':info.score>=50?'var(--amber)':'var(--red)';
-  document.getElementById('chartPrice').textContent='$'+d.close[d.close.length-1].toFixed(2);
-
-  const ivS=info.iv!==null?info.iv.toFixed(0)+'%':'n/a';
-  const ivC=info.iv===null?'var(--text-dim)':'var(--text)';
-  const ivrS=info.ivRank!==null?info.ivRank.toFixed(0):'—';
-  const ivrC=ivrColor(info.ivRank);
-  const ivpS=info.ivPctile!==null?info.ivPctile.toFixed(0):'—';
-  const ivpC=ivrColor(info.ivPctile);
-  const ivrvS=info.ivRvRatio!==null?info.ivRvRatio.toFixed(2)+'x':'—';
-  const ivrvC=ivrvColor(info.ivRvRatio);
-  const tradeStr=info.trade?'$'+info.trade.strike+' ATM ('+info.trade.dte+'d)':'—';
-  const tradeDebit=info.trade?'$'+info.trade.debit.toFixed(2):'—';
-  const tradeBE=info.trade?'$'+info.trade.be_lower.toFixed(2)+' / $'+info.trade.be_upper.toFixed(2):'—';
-  const beS=info.bePct!==null?info.bePct.toFixed(1)+'%':'—';
-  const beC=info.bePct===null?'var(--text-dim)':info.bePct<5?'var(--green)':info.bePct<8?'var(--amber)':'var(--red)';
-  const moveS=info.avgMove!==null?info.avgMove.toFixed(1)+'%':'—';
-  const histVsS=info.histVsImplied!==null?info.histVsImplied.toFixed(2)+'x':'—';
-  const histVsC=info.histVsImplied===null?'var(--text-dim)':info.histVsImplied>1.2?'var(--green)':info.histVsImplied>0.9?'var(--amber)':'var(--red)';
-  const termS=info.ivTermRatio!==null?info.ivTermRatio.toFixed(2)+'x':'—';
-  const termC=info.ivTermRatio===null?'var(--text-dim)':info.ivTermRatio<0.9?'var(--green)':info.ivTermRatio<1.1?'var(--text)':'var(--amber)';
-  const ernC=info.earningsDte===null||info.earningsDte===undefined?'var(--text-dim)':info.earningsDte<=7?'var(--amber)':(info.earningsDte<=21?'var(--green)':info.earningsDte<=30?'var(--orange)':'var(--text-dim)');
-  const ernS=info.earningsDte===null||info.earningsDte===undefined?'—':(info.earningsDte>=7&&info.earningsDte<=21?'★ ':'')+info.earningsDte+'d';
-  const ernTitle=info.earningsDate?'Next earnings: '+info.earningsDate:'no earnings date';
-
-  const ernCatalystBlock=(info.earningsDte!==null&&info.earningsDte!==undefined&&info.earningsDte>=7&&info.earningsDte<=21)
-    ? `<div style="padding:6px 20px;background:var(--green-dim);border-bottom:1px solid var(--green);color:var(--green);font-size:11px;font-weight:600;">★  EARNINGS CATALYST in ${{info.earningsDte}}d (${{info.earningsDate}}) — sweet spot for straddle entry (IV expansion ahead)</div>`
-    : (info.earningsDte!==null&&info.earningsDte!==undefined&&info.earningsDte<=2)
-      ? `<div style="padding:6px 20px;background:var(--amber-dim);border-bottom:1px solid var(--amber);color:var(--amber);font-size:11px;font-weight:600;">⚠  EARNINGS IMMINENT (${{info.earningsDte}}d) — IV already expanded, theta risk if move < implied</div>`
-      : '';
-
-  document.getElementById('chartStats').innerHTML = ernCatalystBlock + `
-    <div style="display:flex;gap:12px;padding:7px 20px;flex-wrap:wrap;">
-    <div class="stat-item"><span class="stat-label">Score</span><span class="stat-value" style="color:${{info.score>=70?'var(--green)':info.score>=50?'var(--amber)':'var(--red)'}}">${{info.score}}</span></div>
-    <div class="stat-item"><span class="stat-label">IV</span><span class="stat-value" style="color:${{ivC}}">${{ivS}}</span></div>
-    <div class="stat-item"><span class="stat-label">IV Rank</span><span class="stat-value" style="color:${{ivrC}}">${{ivrS}}</span></div>
-    <div class="stat-item"><span class="stat-label">IV %ile</span><span class="stat-value" style="color:${{ivpC}}">${{ivpS}}</span></div>
-    <div class="stat-item"><span class="stat-label">IV/RV</span><span class="stat-value" style="color:${{ivrvC}}">${{ivrvS}}</span></div>
-    <div class="stat-item"><span class="stat-label">Term Struct</span><span class="stat-value" style="color:${{termC}}">${{termS}}</span></div>
-    <div class="stat-item"><span class="stat-label">BB Width</span><span class="stat-value">${{info.bbWidth.toFixed(1)}} <span style="font-size:9px;color:var(--text-dim)">(${{info.bbPctile.toFixed(0)}}%ile)</span></span></div>
-    <div class="stat-item"><span class="stat-label">ADX</span><span class="stat-value" style="color:${{info.adx<20?'var(--green)':info.adx<30?'var(--amber)':'var(--orange)'}}">${{info.adx.toFixed(1)}}</span></div>
-    <div class="stat-item"><span class="stat-label">Avg Move</span><span class="stat-value">${{moveS}}</span></div>
-    <div class="stat-item"><span class="stat-label">Hist/Impl</span><span class="stat-value" style="color:${{histVsC}}">${{histVsS}}</span></div>
-    <div class="stat-item"><span class="stat-label">Straddle</span><span class="stat-value" style="font-size:11px;color:var(--orange)">${{tradeStr}}</span></div>
-    <div class="stat-item"><span class="stat-label">Debit</span><span class="stat-value" style="color:var(--amber)">${{tradeDebit}}</span></div>
-    <div class="stat-item"><span class="stat-label">Break-Evens</span><span class="stat-value" style="font-size:10px;color:var(--orange)">${{tradeBE}}</span></div>
-    <div class="stat-item"><span class="stat-label">BE %</span><span class="stat-value" style="color:${{beC}}">${{beS}}</span></div>
-    <div class="stat-item"><span class="stat-label">Earnings</span><span class="stat-value" style="color:${{ernC}}" title="${{ernTitle}}">${{ernS}}</span></div>
-    </div>
-  `;
-
-  const rect=canvas.parentElement.getBoundingClientRect();
-  const dpr=window.devicePixelRatio||1;
-  canvas.width=rect.width*dpr; canvas.height=rect.height*dpr;
-  canvas.style.width=rect.width+'px'; canvas.style.height=rect.height+'px';
-  const ctx=canvas.getContext('2d'); ctx.scale(dpr,dpr);
-  const W=rect.width, H=rect.height;
-  ctx.clearRect(0,0,W,H);
-  const ml=60,mr=20,mt=20,mb=30,cw=W-ml-mr,ch=H-mt-mb,n=d.close.length;
-  let ap=[...d.high,...d.low];
-  if(layers.bb){{ d.bb_upper.forEach(v=>{{if(v!==null)ap.push(v);}}); d.bb_lower.forEach(v=>{{if(v!==null)ap.push(v);}}); }}
-  if(layers.fib) Object.values(d.fib_levels).forEach(v=>ap.push(v));
-  if(layers.ichimoku){{ d.senkou_a.forEach(v=>{{if(v!==null)ap.push(v);}}); d.senkou_b.forEach(v=>{{if(v!==null)ap.push(v);}}); }}
-  if(layers.straddle && d.trade){{ ap.push(d.trade.be_upper); ap.push(d.trade.be_lower); }}
-  ap=ap.filter(v=>v!==null&&!isNaN(v));
-  let pMin=Math.min(...ap)*0.98, pMax=Math.max(...ap)*1.02;
-  const xS=i=>ml+(i/(n-1))*cw, yS=v=>mt+ch-((v-pMin)/(pMax-pMin))*ch;
-
-  ctx.strokeStyle='#1a1a26'; ctx.lineWidth=1;
-  for(let i=0;i<=5;i++){{ const y=mt+(ch/5)*i; ctx.beginPath();ctx.moveTo(ml,y);ctx.lineTo(W-mr,y);ctx.stroke(); ctx.fillStyle='#4a4a5e';ctx.font='10px JetBrains Mono';ctx.textAlign='right';ctx.fillText('$'+(pMax-(pMax-pMin)*(i/5)).toFixed(2),ml-8,y+3); }}
-  ctx.fillStyle='#4a4a5e';ctx.textAlign='center';
-  const ds=Math.floor(n/6); for(let i=0;i<n;i+=ds)ctx.fillText(d.dates[i].slice(5),xS(i),H-8);
-
-  if(layers.volume){{ const mx=Math.max(...d.volume),vh=ch*0.15; for(let i=0;i<n;i++){{ const x=xS(i),bw=Math.max(1,cw/n*0.6),bh=(d.volume[i]/mx)*vh; ctx.fillStyle=d.close[i]>=d.open[i]?'rgba(0,230,118,0.15)':'rgba(255,82,82,0.15)'; ctx.fillRect(x-bw/2,mt+ch-bh,bw,bh); }} }}
-
-  if(layers.bb){{
-    for(let i=1;i<n;i++){{ const bu=d.bb_upper[i],bl=d.bb_lower[i],bup=d.bb_upper[i-1],blp=d.bb_lower[i-1]; if(bu===null||bl===null||bup===null||blp===null)continue; ctx.fillStyle='rgba(255,109,0,0.06)'; ctx.beginPath();ctx.moveTo(xS(i-1),yS(bup));ctx.lineTo(xS(i),yS(bu));ctx.lineTo(xS(i),yS(bl));ctx.lineTo(xS(i-1),yS(blp));ctx.closePath();ctx.fill(); }}
-    const dL=(arr,clr,w)=>{{ ctx.strokeStyle=clr;ctx.lineWidth=w||1;ctx.beginPath();let s=false;for(let i=0;i<n;i++){{if(arr[i]===null){{s=false;continue;}}if(!s){{ctx.moveTo(xS(i),yS(arr[i]));s=true;}}else ctx.lineTo(xS(i),yS(arr[i]));}}ctx.stroke(); }};
-    dL(d.bb_upper,'rgba(255,109,0,0.5)',1);
-    dL(d.bb_lower,'rgba(255,109,0,0.5)',1);
-    dL(d.bb_ma,'rgba(255,109,0,0.3)',1);
-  }}
-
-  if(layers.ichimoku){{
-    for(let i=1;i<n;i++){{ const sa=d.senkou_a[i],sb=d.senkou_b[i],sap=d.senkou_a[i-1],sbp=d.senkou_b[i-1]; if(sa===null||sb===null||sap===null||sbp===null)continue; ctx.fillStyle=sa>=sb?'rgba(0,230,118,0.06)':'rgba(255,82,82,0.06)'; ctx.beginPath();ctx.moveTo(xS(i-1),yS(sap));ctx.lineTo(xS(i),yS(sa));ctx.lineTo(xS(i),yS(sb));ctx.lineTo(xS(i-1),yS(sbp));ctx.closePath();ctx.fill(); }}
-    const dL=(arr,clr)=>{{ ctx.strokeStyle=clr;ctx.lineWidth=1;ctx.beginPath();let s=false;for(let i=0;i<n;i++){{if(arr[i]===null){{s=false;continue;}}if(!s){{ctx.moveTo(xS(i),yS(arr[i]));s=true;}}else ctx.lineTo(xS(i),yS(arr[i]));}}ctx.stroke(); }};
-    dL(d.senkou_a,'rgba(0,230,118,0.35)');dL(d.senkou_b,'rgba(255,82,82,0.35)');
-    ctx.lineWidth=1.2;dL(d.tenkan,'rgba(24,255,255,0.6)');dL(d.kijun,'rgba(179,136,255,0.6)');
-  }}
-
-  if(layers.fib){{
-    const fc={{'0.236':'#ffab4066','0.382':'#ffab4088','0.5':'#ffab40aa','0.618':'#ffab40cc','0.786':'#ffab4088'}};
-    Object.entries(d.fib_levels).forEach(([l,v])=>{{ if(l.includes('High')||l.includes('Low'))return; const y=yS(v);if(y<mt||y>mt+ch)return; ctx.strokeStyle=fc[l]||'#ffab4066';ctx.lineWidth=1;ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(ml,y);ctx.lineTo(W-mr,y);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#ffab40';ctx.font='9px JetBrains Mono';ctx.textAlign='right';ctx.fillText(l+' $'+v.toFixed(2),W-mr,y-3); }});
-  }}
-
-  if(layers.ma){{
-    [[d.ma20,'rgba(68,138,255,0.6)'],[d.ma50,'rgba(179,136,255,0.6)']].forEach(([arr,clr])=>{{ ctx.strokeStyle=clr;ctx.lineWidth=1.5;ctx.setLineDash([]);ctx.beginPath();let s=false;for(let i=0;i<n;i++){{if(arr[i]===null){{s=false;continue;}}if(!s){{ctx.moveTo(xS(i),yS(arr[i]));s=true;}}else ctx.lineTo(xS(i),yS(arr[i]));}}ctx.stroke(); }});
-  }}
-
-  const cW=Math.max(1,Math.min(6,cw/n*0.7));
-  for(let i=0;i<n;i++){{ const x=xS(i),o=d.open[i],h=d.high[i],l=d.low[i],c=d.close[i],bull=c>=o; ctx.strokeStyle=bull?'#00e676':'#ff5252';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x,yS(h));ctx.lineTo(x,yS(l));ctx.stroke(); const tp=yS(Math.max(o,c)),bt=yS(Math.min(o,c)),bH=Math.max(1,bt-tp); if(bull){{ctx.fillStyle='#0a0a0f';ctx.fillRect(x-cW/2,tp,cW,bH);ctx.strokeRect(x-cW/2,tp,cW,bH);}}else{{ctx.fillStyle='#ff5252';ctx.fillRect(x-cW/2,tp,cW,bH);}} }}
-
-  // Straddle breakeven lines + strike
-  if(layers.straddle && d.trade){{
-    const strike=d.trade.strike, beU=d.trade.be_upper, beL=d.trade.be_lower;
-    // ATM strike
-    let y=yS(strike); if(y>=mt&&y<=mt+ch){{
-      ctx.strokeStyle='rgba(255,109,0,0.8)';ctx.lineWidth=2;ctx.setLineDash([]);ctx.beginPath();ctx.moveTo(ml,y);ctx.lineTo(W-mr,y);ctx.stroke();
-      ctx.fillStyle='rgba(255,109,0,0.9)';ctx.font='bold 10px JetBrains Mono';ctx.textAlign='left';ctx.fillText('ATM $'+strike.toFixed(2),ml+5,y-5);
-    }}
-    // Upper breakeven
-    y=yS(beU); if(y>=mt&&y<=mt+ch){{
-      ctx.strokeStyle='rgba(0,230,118,0.6)';ctx.lineWidth=1.5;ctx.setLineDash([6,4]);ctx.beginPath();ctx.moveTo(ml,y);ctx.lineTo(W-mr,y);ctx.stroke();ctx.setLineDash([]);
-      ctx.fillStyle='rgba(0,230,118,0.8)';ctx.font='10px JetBrains Mono';ctx.textAlign='left';ctx.fillText('BE↑ $'+beU.toFixed(2),ml+5,y-4);
-    }}
-    // Lower breakeven
-    y=yS(beL); if(y>=mt&&y<=mt+ch){{
-      ctx.strokeStyle='rgba(255,82,82,0.6)';ctx.lineWidth=1.5;ctx.setLineDash([6,4]);ctx.beginPath();ctx.moveTo(ml,y);ctx.lineTo(W-mr,y);ctx.stroke();ctx.setLineDash([]);
-      ctx.fillStyle='rgba(255,82,82,0.8)';ctx.font='10px JetBrains Mono';ctx.textAlign='left';ctx.fillText('BE↓ $'+beL.toFixed(2),ml+5,y+12);
-    }}
-  }}
-
-  const lp=d.close[n-1]; ctx.strokeStyle='rgba(255,255,255,0.3)';ctx.lineWidth=1;ctx.setLineDash([2,3]);ctx.beginPath();ctx.moveTo(ml,yS(lp));ctx.lineTo(W-mr,yS(lp));ctx.stroke();ctx.setLineDash([]);
-}}
-
-document.addEventListener('keydown',e=>{{ if(e.target.tagName==='INPUT')return; if(e.key==='ArrowDown'||e.key==='ArrowRight'){{e.preventDefault();nextTicker();}} if(e.key==='ArrowUp'||e.key==='ArrowLeft'){{e.preventDefault();prevTicker();}} if(e.key==='Enter'&&filteredData.length>0&&selectedIdx<0)selectTicker(filteredData[0].ticker,0); }});
-window.addEventListener('resize',()=>{{if(selectedTicker)drawChart(selectedTicker);}});
-
-renderTable();
-if(filteredData.length>0)selectTicker(filteredData[0].ticker,0);
-</script>
-</body>
-</html>"""
-    return html
+    return render_straddle_html(results, chart_data)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

@@ -1,7 +1,8 @@
-"""Offline regression coverage for pullback entry timing."""
+"""Offline unit and regression tests for Put Selling Scanner v3 (CSP Wheel)."""
 import contextlib
 import io
 import json
+import os
 import re
 import unittest
 from unittest.mock import patch
@@ -9,77 +10,184 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from put_scanner import compute_entry_timing, fetch_and_analyze, generate_html, put_sell_score
+from put_scanner import (
+    classify_iv_elevation,
+    compute_entry_timing,
+    compute_iv_rank,
+    compute_trend,
+    fetch_and_analyze,
+    generate_html,
+    load_watchlist,
+    put_sell_score,
+)
 
 
-def price_history(move=-1.0):
-    close = np.linspace(100, 130, 100)
-    close[-1] = close[-2] + move
-    return pd.DataFrame({
-        "Open": close + 0.2, "High": close + 1,
-        "Low": close - 1, "Close": close, "Volume": 1000,
-    }, index=pd.bdate_range("2026-01-01", periods=100))
+def make_price_history(start=100.0, end=130.0, n=120, last_move=-1.0):
+    close = np.linspace(start, end, n)
+    close[-1] = close[-2] + last_move
+    return pd.DataFrame(
+        {
+            "Open": close + 0.2,
+            "High": close + 1.0,
+            "Low": close - 1.0,
+            "Close": close,
+            "Volume": 1000,
+        },
+        index=pd.bdate_range("2026-01-01", periods=n),
+    )
 
 
-class EntryTimingTests(unittest.TestCase):
-    def test_pullback_sizes_and_no_chasing(self):
-        for move, points in [(-0.1, 4), (-0.5, 10), (-1, 10), (-2, 10),
-                             (-2.5, 4), (-3, 4), (-3.1, 0), (0, 0), (1, 0)]:
-            with self.subTest(move=move):
-                result = compute_entry_timing(price_history(move), True)
-                self.assertTrue(result["trend_intact"])
-                self.assertEqual(result["entry_points"], points)
+class WatchlistTests(unittest.TestCase):
+    def test_loads_options_bag_yaml_and_bucket_overrides(self):
+        path = os.path.join(os.path.dirname(__file__), "watchlist.yaml")
+        items = load_watchlist(path)
+        self.assertGreaterEqual(len(items), 20)
+        by_sym = {x["symbol"]: x for x in items}
 
-    def test_requires_cloud_price_support_and_rising_average(self):
-        self.assertEqual(compute_entry_timing(price_history(), False)["entry_points"], 0)
-        self.assertEqual(compute_entry_timing(price_history(-12), True)["entry_points"], 0)
-        df = price_history()
-        close = np.linspace(140, 100, 100)
-        close[-2:] = [125, 124]  # Red day above MA, but MA still falling.
-        df["Close"] = close
-        self.assertEqual(compute_entry_timing(df, True)["entry_points"], 0)
+        self.assertEqual(by_sym["AAPL"]["risk_bucket"], "blue_chip")
+        self.assertEqual((by_sym["AAPL"]["delta_min"], by_sym["AAPL"]["delta_max"]), (0.20, 0.30))
+        self.assertEqual((by_sym["AAPL"]["dte_min"], by_sym["AAPL"]["dte_max"]), (30, 45))
 
-    def test_close_to_close_includes_gap_and_excludes_current_range(self):
-        df = price_history()
-        df.loc[df.index[-1], "Open"] = df["Close"].iloc[-1] - 2
-        baseline = compute_entry_timing(df, True)
-        self.assertLess(baseline["day_change_pct"], 0)  # Green candle, red day.
-        self.assertEqual(baseline["entry_points"], 10)
-        df.loc[df.index[-1], ["High", "Low"]] = [200, 50]
-        self.assertEqual(compute_entry_timing(df, True), baseline)
+        # TSLA note override lowers delta band even inside blue_chip
+        self.assertEqual(by_sym["TSLA"]["risk_bucket"], "blue_chip")
+        self.assertEqual((by_sym["TSLA"]["delta_min"], by_sym["TSLA"]["delta_max"]), (0.15, 0.20))
 
-    def test_unavailable_baseline_does_not_earn_bonus(self):
-        df = price_history().tail(10)
-        self.assertEqual(compute_entry_timing(df, True)["entry_points"], 0)
-        df = price_history()
-        df.loc[df.index[-2], "Close"] = 0
-        result = compute_entry_timing(df, True)
-        self.assertIsNone(result["day_change_pct"])
-        self.assertEqual(result["entry_points"], 0)
+        self.assertEqual(by_sym["HOOD"]["risk_bucket"], "medium_risk")
+        self.assertEqual((by_sym["HOOD"]["delta_min"], by_sym["HOOD"]["delta_max"]), (0.15, 0.20))
+        self.assertIn("SPCX", by_sym)
+        self.assertIn("ANT", by_sym)
+        self.assertIn("CELH", by_sym)
+        self.assertEqual(by_sym["CELH"]["risk_bucket"], "medium_risk")
 
-    def test_timing_changes_ranking_even_when_original_score_saturates(self):
-        row = {"above_cloud": True, "RSI_14": 40, "iv": 60,
-               "ROC_10": 3, "accel": 4, "ndx_rel_strength": 3,
-               "dist_to_fib_618_pct": 0, "dist_to_fib_50_pct": 0,
-               "opt_roc": 3}
-        self.assertEqual(put_sell_score(row), 90)
-        self.assertEqual(put_sell_score(dict(row, entry_points=10)), 100)
-        modest = {"above_cloud": True, "entry_points": 10}
-        self.assertLess(put_sell_score(dict(modest, earnings_dte=2)), put_sell_score(modest))
 
-    def test_analysis_and_dashboard_carry_entry_fields(self):
-        with patch("put_scanner.load_price", side_effect=lambda *args: price_history()), \
+class TrendAndEntryTests(unittest.TestCase):
+    def test_trend_classification_up_flat_down(self):
+        up_df = make_price_history(100, 135, 120, last_move=-1.0)
+        self.assertEqual(compute_trend(up_df)["trend_state"], "UP")
+
+        flat_df = make_price_history(100, 100.5, 120, last_move=-0.5)
+        self.assertEqual(compute_trend(flat_df)["trend_state"], "FLAT")
+
+        down_df = make_price_history(140, 100, 120, last_move=-1.0)
+        self.assertEqual(compute_trend(down_df)["trend_state"], "DOWN")
+
+    def test_red_day_entry_favors_orderly_pullbacks_in_up_or_flat(self):
+        # Prior ATR is ~2.0, so -1.0 is ~-0.5 ATR -> Sweet-Spot Red (30 pts)
+        up_red = compute_entry_timing(make_price_history(100, 130, 120, -1.0), "UP")
+        self.assertEqual(up_red["entry_setup"], "Sweet-Spot Red")
+        self.assertEqual(up_red["entry_points"], 30)
+
+        flat_red = compute_entry_timing(make_price_history(100, 100.5, 120, -1.0), "FLAT")
+        self.assertEqual(flat_red["entry_setup"], "Sweet-Spot Red")
+        self.assertEqual(flat_red["entry_points"], 30)
+
+        green = compute_entry_timing(make_price_history(100, 130, 120, +1.5), "UP")
+        self.assertEqual(green["entry_setup"], "Green / Wait")
+        self.assertEqual(green["entry_points"], 4)
+
+        down = compute_entry_timing(make_price_history(140, 100, 120, -1.0), "DOWN")
+        self.assertEqual(down["entry_setup"], "Downtrend")
+        self.assertEqual(down["entry_points"], 0)
+
+        crash = compute_entry_timing(make_price_history(100, 130, 120, -6.0), "UP")
+        self.assertEqual(crash["entry_setup"], "Knife / Crash")
+        self.assertEqual(crash["entry_points"], 8)
+
+
+class ScoringAndRiskTests(unittest.TestCase):
+    def test_score_rewards_up_or_flat_red_elevated_iv(self):
+        ideal_up, bk = put_sell_score({
+            "trend_state": "UP",
+            "entry_points": 30,
+            "iv_rank": 75,
+            "iv_hv_ratio": 1.35,
+            "opt_yield_annual": 26.0,
+            "earnings_dte": None,
+        })
+        self.assertEqual(ideal_up, 100)
+        self.assertEqual(bk, {"trend": 25, "entry": 30, "iv": 25, "yield": 20, "earnings": 0})
+
+        ideal_flat, _ = put_sell_score({
+            "trend_state": "FLAT",
+            "entry_points": 30,
+            "iv_rank": 75,
+            "iv_hv_ratio": 1.35,
+            "opt_yield_annual": 26.0,
+        })
+        self.assertEqual(ideal_flat, 95)
+
+        green_day, _ = put_sell_score({
+            "trend_state": "UP",
+            "entry_points": 4,
+            "iv_rank": 75,
+            "iv_hv_ratio": 1.35,
+            "opt_yield_annual": 26.0,
+        })
+        self.assertLess(green_day, ideal_flat)
+
+        ern_risk, _ = put_sell_score({
+            "trend_state": "UP",
+            "entry_points": 30,
+            "iv_rank": 75,
+            "iv_hv_ratio": 1.35,
+            "opt_yield_annual": 26.0,
+            "earnings_dte": 5,
+            "opt_dte": 38,
+        })
+        self.assertEqual(ern_risk, 80)
+
+    def test_iv_rank_from_cache_samples(self):
+        samples = [20.0 + i for i in range(20)]  # 20..39
+        ivr, lo, hi, src = compute_iv_rank(35.0, make_price_history()["Close"], samples)
+        self.assertEqual((lo, hi), (20.0, 39.0))
+        self.assertEqual(ivr, 79)
+        self.assertIn("cache 20d", src)
+
+    def test_iv_elevation_is_ticker_relative(self):
+        ratio, status = classify_iv_elevation(26.0, 20.0)
+        self.assertEqual(ratio, 1.3)
+        self.assertEqual(status, "HIGH")
+
+        ratio_low, status_low = classify_iv_elevation(45.0, 60.0)
+        self.assertEqual(ratio_low, 0.75)
+        self.assertEqual(status_low, "CHEAP")
+
+
+class DashboardTests(unittest.TestCase):
+    def test_analysis_and_dashboard_render_lightweight_charts(self):
+        with patch("put_scanner.load_price", side_effect=lambda *args: make_price_history()), \
              contextlib.redirect_stdout(io.StringIO()):
-            rows, charts, ndx = fetch_and_analyze(
-                [{"symbol": "TEST"}], skip_iv=True, skip_earnings=True, cache_dir="offline")
+            rows, charts = fetch_and_analyze(
+                [{"symbol": "AAPL", "risk_bucket": "blue_chip", "sector": "Tech Hardware"}],
+                skip_iv=True,
+                skip_earnings=True,
+                cache_dir="offline",
+            )
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["entry_points"], 10)
-        html = generate_html(rows, charts, ndx)
+        self.assertEqual(rows[0]["trend_state"], "UP")
+        self.assertEqual(rows[0]["entry_points"], 30)
+        html = generate_html(rows, charts)
+        self.assertIn("lightweight-charts", html)
+        self.assertIn("createPriceLine", html)
         data = json.loads(re.search(r"const tableData = (.*?);\n", html).group(1))
-        self.assertEqual(data[0]["entryPoints"], 10)
-        self.assertLess(data[0]["dayChange"], 0)
-        self.assertEqual(data[0]["priceAsOf"], price_history().index[-1].strftime("%Y-%m-%d"))
-        self.assertIn("Uptrend + Pullback", html)
+        self.assertEqual(data[0]["ticker"], "AAPL")
+        self.assertEqual(data[0]["risk_bucket"], "blue_chip")
+
+    def test_short_history_ipo_scores_using_20ma_fallback(self):
+        ipo_df = make_price_history(start=160.0, end=145.0, n=22, last_move=-5.0)
+        with patch("put_scanner.load_price", side_effect=lambda *args: ipo_df), \
+             contextlib.redirect_stdout(io.StringIO()):
+            rows, _ = fetch_and_analyze(
+                [{"symbol": "ANT", "risk_bucket": "medium_risk", "sector": "AI"}],
+                skip_iv=True,
+                skip_earnings=True,
+                cache_dir="offline",
+            )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["ticker"], "ANT")
+        self.assertEqual(rows[0]["trend_state"], "DOWN")
+        self.assertIsNone(rows[0]["ma50"])
+        self.assertIsNone(rows[0]["dist_50ma_pct"])
 
 
 if __name__ == "__main__":

@@ -1,51 +1,33 @@
 #!/usr/bin/env python3
 """
-PUT SELLING SCANNER v2
-----------------------
-Scans a watchlist, computes technicals (Ichimoku, Fibs, RSI, ROC, NDX
-momentum + acceleration) + implied volatility from options chain, scores
-each for put-selling attractiveness, and generates an interactive HTML
-dashboard with price / IV / cloud filters.
-
-INSTALL:
-    pip install yfinance pandas numpy pyyaml
+PUT SELLING SCANNER v3 — Cash-Secured Puts / Wheel
+--------------------------------------------------
+Focused scanner for a clean CSP / wheel universe:
+  - Bucket-aware 30-45 DTE put selection (blue_chip 0.20-0.30Δ, medium_risk 0.15-0.20Δ)
+  - Transparent 0-100 score: Trend (Up/Flat) + Red-Day Entry + Ticker-Relative IV + Yield
+  - Explicit Risk Factor (LOW / MED / HIGH) combining bucket, realized vol, earnings, trend
+  - Clean dark dashboard with TradingView Lightweight Charts + target put strike overlay
 
 USAGE:
-    python put_scanner.py                          # default 55-ticker list
-    python put_scanner.py -w my_tickers.txt        # one ticker per line
-    python put_scanner.py -w my_tickers.csv        # CSV with ticker/symbol column
-    python put_scanner.py -w my_tickers.yaml       # YAML list
-    python put_scanner.py --min-price 10 --max-price 200
-    python put_scanner.py --skip-iv                # skip options chain (faster)
-
-WATCHLIST FILE FORMATS:
-    .txt   one ticker per line, # comments allowed
-    .csv   needs a column named ticker, symbol, or Ticker (or just first col)
-           can also have sector, notes columns (passed through to dashboard)
-    .yaml  either a flat list:
-               - AAPL
-               - TSLA
-           or keyed with metadata:
-               tickers:
-                 - symbol: AAPL
-                   sector: Tech
-                 - symbol: TSLA
-                   sector: EV
+    python3 put_scanner.py -w watchlist.yaml --cache
+    python3 put_scanner.py -w watchlist.yaml
+    python3 put_scanner.py -w watchlist.yaml --skip-iv
 """
 
 import argparse
 import csv
 import json
 import os
+import re
 import sys
-from datetime import datetime, timedelta
-from math import log, sqrt, exp
+from datetime import datetime
+from math import erf, log, sqrt
 
 import numpy as np
 import pandas as pd
 import yfinance as yf
 
-from cache_utils import load_price, load_options, load_earnings, latest_cache_dir
+from cache_utils import CACHE_ROOT, load_earnings, load_options, load_price, latest_cache_dir
 
 try:
     import yaml
@@ -54,18 +36,47 @@ except ImportError:
     HAS_YAML = False
 
 
-# ── DEFAULT WATCHLIST ───────────────────────────────────────────────────────
+# ── DEFAULT STRATEGY BUCKETS ────────────────────────────────────────────────
+DEFAULT_BUCKETS = {
+    "blue_chip": {
+        "label": "Blue Chip",
+        "target_allocation_pct": "75-80",
+        "delta_min": 0.20,
+        "delta_max": 0.30,
+        "dte_min": 30,
+        "dte_max": 45,
+    },
+    "medium_risk": {
+        "label": "Medium Risk",
+        "target_allocation_pct": "20-25",
+        "delta_min": 0.15,
+        "delta_max": 0.20,
+        "dte_min": 30,
+        "dte_max": 45,
+    },
+}
+
 DEFAULT_WATCHLIST = [
-    "AAPL", "MSFT", "GOOGL", "AMZN", "META", "NVDA", "TSLA", "AMD", "INTC", "MU",
-    "SOFI", "HOOD", "JPM", "GS", "BAC", "C", "SCHW",
-    "COIN", "MARA", "MSTR",
-    "NKE", "SBUX", "DIS", "NFLX", "ABNB", "UBER",
-    "XOM", "CVX", "ET", "MPLX", "OXY",
-    "F", "GM", "RIVN", "LCID", "BA",
-    "PFE", "MRNA", "ABBV", "JNJ",
-    "AVGO", "QCOM", "TSM", "ASML", "ARM",
-    "PLTR", "SNAP", "SQ", "PYPL", "ROKU", "RBLX",
-    "SPY", "QQQ", "IWM", "IBIT",
+    {"symbol": "AMZN", "risk_bucket": "blue_chip", "sector": "Consumer / Cloud"},
+    {"symbol": "GOOG", "risk_bucket": "blue_chip", "sector": "Tech / Search"},
+    {"symbol": "AAPL", "risk_bucket": "blue_chip", "sector": "Tech Hardware"},
+    {"symbol": "META", "risk_bucket": "blue_chip", "sector": "Tech / Social"},
+    {"symbol": "NVDA", "risk_bucket": "blue_chip", "sector": "Semiconductors"},
+    {"symbol": "MSFT", "risk_bucket": "blue_chip", "sector": "Enterprise Software / Cloud"},
+    {"symbol": "TSLA", "risk_bucket": "blue_chip", "sector": "Auto / Energy", "notes": "Lower delta (0.15-0.20)"},
+    {"symbol": "QQQ",  "risk_bucket": "blue_chip", "sector": "Index ETF (Nasdaq-100)"},
+    {"symbol": "IWM",  "risk_bucket": "blue_chip", "sector": "Index ETF (Small Caps)"},
+    {"symbol": "GLD",  "risk_bucket": "blue_chip", "sector": "Commodities (Gold)"},
+    {"symbol": "XLF",  "risk_bucket": "blue_chip", "sector": "Sector ETF (Financials)"},
+    {"symbol": "XLE",  "risk_bucket": "blue_chip", "sector": "Sector ETF (Energy)"},
+    {"symbol": "TLT",  "risk_bucket": "blue_chip", "sector": "Fixed Income (20+ Yr Treasuries)"},
+    {"symbol": "IBIT", "risk_bucket": "medium_risk", "sector": "Crypto ETF (Bitcoin)"},
+    {"symbol": "HOOD", "risk_bucket": "medium_risk", "sector": "Fintech / Brokerage"},
+    {"symbol": "SOFI", "risk_bucket": "medium_risk", "sector": "Fintech / Banking"},
+    {"symbol": "SPCX", "risk_bucket": "medium_risk", "sector": "Aerospace & Defense"},
+    {"symbol": "SHOP", "risk_bucket": "medium_risk", "sector": "E-Commerce"},
+    {"symbol": "OKTA", "risk_bucket": "medium_risk", "sector": "Cybersecurity / Identity"},
+    {"symbol": "DDOG", "risk_bucket": "medium_risk", "sector": "Cloud Software / Observability"},
 ]
 
 
@@ -73,14 +84,60 @@ DEFAULT_WATCHLIST = [
 #  WATCHLIST LOADERS
 # ═══════════════════════════════════════════════════════════════════════════
 
+def _parse_range(val, default_min, default_max):
+    """Parse '0.20-0.30' or '30-45' or [min, max] into (float, float)."""
+    if val is None:
+        return default_min, default_max
+    if isinstance(val, (int, float)):
+        return float(val), float(val)
+    if isinstance(val, (list, tuple)) and len(val) == 2:
+        return float(val[0]), float(val[1])
+    if isinstance(val, str):
+        m = re.search(r"(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)", val)
+        if m:
+            lo, hi = float(m.group(1)), float(m.group(2))
+            return (min(lo, hi), max(lo, hi))
+    return default_min, default_max
+
+
+def _enrich_item_with_bucket(item, buckets):
+    bucket_key = (item.get("risk_bucket") or "blue_chip").strip().lower()
+    bcfg = buckets.get(bucket_key, DEFAULT_BUCKETS["blue_chip"])
+
+    d_min, d_max = bcfg["delta_min"], bcfg["delta_max"]
+    dte_min, dte_max = bcfg["dte_min"], bcfg["dte_max"]
+
+    # Explicit ticker overrides
+    if item.get("target_delta") is not None:
+        d_min, d_max = _parse_range(item["target_delta"], d_min, d_max)
+    elif item.get("notes"):
+        # Support note overrides like "Lower delta (0.15-0.20)"
+        m = re.search(r"delta[^\d]*(\d\.\d+)\s*[-–]\s*(\d\.\d+)", item["notes"], re.IGNORECASE)
+        if m:
+            d_min, d_max = float(m.group(1)), float(m.group(2))
+
+    if item.get("dte") is not None:
+        dte_min, dte_max = _parse_range(item["dte"], dte_min, dte_max)
+
+    item["risk_bucket"] = bucket_key
+    item["bucket_label"] = bcfg.get("label", bucket_key.replace("_", " ").title())
+    item["target_allocation_pct"] = str(bcfg.get("target_allocation_pct", ""))
+    item["delta_min"] = d_min
+    item["delta_max"] = d_max
+    item["target_delta"] = round((d_min + d_max) / 2.0, 3)
+    item["dte_min"] = int(dte_min)
+    item["dte_max"] = int(dte_max)
+    item["target_dte"] = int(round((dte_min + dte_max) / 2.0))
+    return item
+
+
 def load_watchlist(path):
     ext = os.path.splitext(path)[1].lower()
     if ext in (".yaml", ".yml"):
         return _load_yaml(path)
     elif ext == ".csv":
         return _load_csv(path)
-    else:
-        return _load_txt(path)
+    return _load_txt(path)
 
 
 def _load_txt(path):
@@ -90,7 +147,7 @@ def _load_txt(path):
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            items.append({"symbol": line.split()[0].upper()})
+            items.append(_enrich_item_with_bucket({"symbol": line.split()[0].upper()}, DEFAULT_BUCKETS))
     return items
 
 
@@ -107,15 +164,15 @@ def _load_csv(path):
         if ticker_col is None and reader.fieldnames:
             ticker_col = reader.fieldnames[0]
 
-        sector_col = notes_col = None
-        for candidate in ("sector", "group", "category"):
-            if candidate in headers:
-                sector_col = reader.fieldnames[headers.index(candidate)]
-                break
-        for candidate in ("notes", "note", "comment"):
-            if candidate in headers:
-                notes_col = reader.fieldnames[headers.index(candidate)]
-                break
+        def find_col(*names):
+            for c in names:
+                if c in headers:
+                    return reader.fieldnames[headers.index(c)]
+            return None
+
+        sector_col = find_col("sector", "group", "category")
+        notes_col = find_col("notes", "note", "comment")
+        bucket_col = find_col("risk_bucket", "bucket", "risk")
 
         for row in reader:
             sym = (row.get(ticker_col) or "").strip().upper()
@@ -126,7 +183,9 @@ def _load_csv(path):
                 item["sector"] = row[sector_col].strip()
             if notes_col and row.get(notes_col):
                 item["notes"] = row[notes_col].strip()
-            items.append(item)
+            if bucket_col and row.get(bucket_col):
+                item["risk_bucket"] = row[bucket_col].strip()
+            items.append(_enrich_item_with_bucket(item, DEFAULT_BUCKETS))
     return items
 
 
@@ -137,32 +196,60 @@ def _load_yaml(path):
     with open(path) as f:
         data = yaml.safe_load(f)
 
-    items = []
+    buckets = {k: dict(v) for k, v in DEFAULT_BUCKETS.items()}
+
     if isinstance(data, list):
         entries = data
     elif isinstance(data, dict):
-        entries = data.get("tickers") or data.get("watchlist") or data.get("symbols") or []
+        root = data.get("options_bag") if isinstance(data.get("options_bag"), dict) else data
+        raw_buckets = root.get("buckets")
+        if isinstance(raw_buckets, dict):
+            for bname, bval in raw_buckets.items():
+                if not isinstance(bval, dict):
+                    continue
+                key = bname.strip().lower()
+                base = DEFAULT_BUCKETS.get(key, DEFAULT_BUCKETS["blue_chip"])
+                d_min, d_max = _parse_range(bval.get("target_delta"), base["delta_min"], base["delta_max"])
+                dte_min, dte_max = _parse_range(bval.get("dte"), base["dte_min"], base["dte_max"])
+                buckets[key] = {
+                    "label": key.replace("_", " ").title(),
+                    "target_allocation_pct": str(bval.get("target_allocation_pct", base.get("target_allocation_pct", ""))),
+                    "delta_min": d_min,
+                    "delta_max": d_max,
+                    "dte_min": int(dte_min),
+                    "dte_max": int(dte_max),
+                }
+        entries = root.get("tickers") or root.get("watchlist") or root.get("symbols") or []
     else:
         print(f"ERROR: Unrecognized YAML structure in {path}")
         sys.exit(1)
 
+    items = []
     for entry in entries:
         if isinstance(entry, str):
-            items.append({"symbol": entry.upper()})
+            items.append(_enrich_item_with_bucket({"symbol": entry.upper()}, buckets))
         elif isinstance(entry, dict):
-            sym = (entry.get("symbol") or entry.get("ticker") or "").upper()
-            if sym:
-                item = {"symbol": sym}
-                if entry.get("sector"):
-                    item["sector"] = entry["sector"]
-                if entry.get("notes"):
-                    item["notes"] = entry["notes"]
-                items.append(item)
+            sym = (entry.get("symbol") or entry.get("ticker") or "").strip().upper()
+            if not sym:
+                continue
+            item = {"symbol": sym}
+            if entry.get("sector"):
+                item["sector"] = str(entry["sector"]).strip()
+            note = entry.get("notes") or entry.get("note")
+            if note:
+                item["notes"] = str(note).strip()
+            if entry.get("risk_bucket"):
+                item["risk_bucket"] = str(entry["risk_bucket"]).strip()
+            if entry.get("target_delta") is not None:
+                item["target_delta"] = entry["target_delta"]
+            if entry.get("dte") is not None:
+                item["dte"] = entry["dte"]
+            items.append(_enrich_item_with_bucket(item, buckets))
     return items
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  TECHNICAL INDICATORS
+#  TECHNICALS, TREND & VOLATILITY
 # ═══════════════════════════════════════════════════════════════════════════
 
 def compute_rsi(series, period=14):
@@ -175,58 +262,398 @@ def compute_rsi(series, period=14):
     return 100 - (100 / (1 + rs))
 
 
-def compute_ichimoku(df):
-    high, low, close = df["High"], df["Low"], df["Close"]
-    tenkan = (high.rolling(9).max() + low.rolling(9).min()) / 2
-    kijun = (high.rolling(26).max() + low.rolling(26).min()) / 2
-    senkou_a = ((tenkan + kijun) / 2).shift(26)
-    senkou_b = ((high.rolling(52).max() + low.rolling(52).min()) / 2).shift(26)
-    chikou = close.shift(-26)
-    return tenkan, kijun, senkou_a, senkou_b, chikou
+def compute_realized_vol_series(close, window=20):
+    """Rolling annualized realized volatility (%) series from daily log returns."""
+    log_ret = np.log(close / close.shift(1))
+    return log_ret.rolling(window).std() * sqrt(252) * 100.0
 
 
-def compute_fibonacci_levels(df, lookback=60):
-    recent = df.tail(lookback)
-    sh = recent["High"].max()
-    sl = recent["Low"].min()
-    d = sh - sl
+def compute_realized_vol(close, window=20):
+    """Annualized realized volatility (%) from daily log returns."""
+    vol = compute_realized_vol_series(close, window)
+    val = vol.iloc[-1] if len(vol) else np.nan
+    return round(float(val), 1) if np.isfinite(val) else None
+
+
+def _extract_chain_atm_iv(opts, target_dte=37):
+    """Extract ~30-45 DTE ATM put IV (%) from a cached options dict."""
+    if not opts or not opts.get("expirations") or not opts.get("spot"):
+        return None
+    spot = float(opts["spot"])
+    if spot <= 0:
+        return None
+    expirations = opts["expirations"]
+    # Use the earliest expiry date as reference if snapshot date is unknown
+    chains = opts.get("chains") or {}
+    if not chains:
+        return None
+    # Pick expiry closest to target_dte from the first available expiry
+    try:
+        dates = [(e, datetime.strptime(e, "%Y-%m-%d").date()) for e in expirations if e in chains]
+    except ValueError:
+        return None
+    if not dates:
+        return None
+    dates.sort(key=lambda x: x[1])
+    base_date = dates[0][1]
+    best_exp = min(dates, key=lambda x: abs((x[1] - base_date).days - target_dte))[0]
+    puts = chains[best_exp].get("puts")
+    if puts is None or puts.empty:
+        return None
+    puts = puts.copy()
+    puts["strike"] = pd.to_numeric(puts["strike"], errors="coerce")
+    puts["iv_dec"] = pd.to_numeric(puts["impliedVolatility"], errors="coerce")
+    puts = puts.dropna(subset=["strike", "iv_dec"])
+    if puts.empty:
+        return None
+    atm = puts.loc[(puts["strike"] - spot).abs().idxmin()]
+    iv = float(atm["iv_dec"]) * 100.0
+    return round(iv, 1) if 5.0 <= iv <= 400.0 else None
+
+
+def _load_or_update_iv_history(tickers):
+    """Maintain a lightweight cache/iv_history.json of daily ATM IV snapshots
+    extracted from cache/YYYY-MM-DD/options/*.pkl for fast true IV Rank."""
+    hist_path = os.path.join(CACHE_ROOT, "iv_history.json")
+    history = {}
+    if os.path.exists(hist_path):
+        try:
+            with open(hist_path) as f:
+                history = json.load(f)
+        except Exception:
+            history = {}
+
+    if not os.path.isdir(CACHE_ROOT):
+        return history
+
+    date_dirs = sorted(
+        d for d in os.listdir(CACHE_ROOT)
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", d)
+        and os.path.isdir(os.path.join(CACHE_ROOT, d, "options"))
+    )[-260:]
+
+    updated = False
+    for d in date_dirs:
+        opt_dir = os.path.join(CACHE_ROOT, d, "options")
+        for sym in tickers:
+            sym_hist = history.setdefault(sym, {})
+            if d in sym_hist:
+                continue
+            pkl_path = os.path.join(opt_dir, f"{sym}.pkl")
+            if not os.path.exists(pkl_path):
+                continue
+            opts = load_options(os.path.join(CACHE_ROOT, d), sym)
+            iv_val = _extract_chain_atm_iv(opts)
+            if iv_val is not None:
+                sym_hist[d] = iv_val
+                updated = True
+
+    if updated:
+        try:
+            with open(hist_path, "w") as f:
+                json.dump(history, f)
+        except Exception:
+            pass
+    return history
+
+
+def compute_iv_rank(current_iv, close_series, cached_iv_values=None):
+    """Compute 0-100 IV Rank.
+
+    Uses true cached IV history when >= 15 historical observations exist;
+    otherwise falls back to 52-week rolling 20-day realized vol range as proxy.
+    Returns (iv_rank, iv_low, iv_high, source_label).
+    """
+    if current_iv is None:
+        return None, None, None, "N/A"
+
+    samples = [float(v) for v in (cached_iv_values or []) if v is not None and 5.0 <= float(v) <= 400.0]
+    if len(samples) >= 15:
+        lo = min(min(samples), current_iv)
+        hi = max(max(samples), current_iv)
+        if hi > lo:
+            ivr = round(max(0.0, min(100.0, ((current_iv - lo) / (hi - lo)) * 100.0)))
+        else:
+            ivr = 50
+        return ivr, round(lo, 1), round(hi, 1), f"cache {len(samples)}d ({lo:.0f}-{hi:.0f}%)"
+
+    # Fallback: 52-week rolling 20d realized vol range
+    hv_series = compute_realized_vol_series(close_series, 20).dropna().tail(252)
+    if len(hv_series) >= 30:
+        lo = float(hv_series.quantile(0.02))
+        hi = float(hv_series.quantile(0.98))
+        if hi > lo:
+            ivr = round(max(0.0, min(100.0, ((current_iv - lo) / (hi - lo)) * 100.0)))
+        else:
+            ivr = 50
+        return ivr, round(lo, 1), round(hi, 1), f"52w HV proxy ({lo:.0f}-{hi:.0f}%)"
+
+    return None, None, None, "N/A"
+
+
+def compute_trend(df):
+    """Classify medium-term trend as UP, FLAT, or DOWN.
+
+    UP   : Price holding near/above a rising 50MA (and not broken below 200MA).
+    FLAT : Sideways/consolidating near 50MA with a gently flat slope.
+    DOWN : Broken below 50MA or falling 50MA with price underneath.
+    """
+    close = df["Close"]
+    price = float(close.iloc[-1])
+    ma20_s = close.rolling(20).mean()
+    ma50_s = close.rolling(50).mean()
+    ma200_s = close.rolling(200).mean()
+
+    ma20 = float(ma20_s.iloc[-1]) if np.isfinite(ma20_s.iloc[-1]) else price
+    has_ma50 = len(ma50_s) >= 50 and np.isfinite(ma50_s.iloc[-1])
+    ma50 = float(ma50_s.iloc[-1]) if has_ma50 else None
+    ma200 = float(ma200_s.iloc[-1]) if len(ma200_s) >= 200 and np.isfinite(ma200_s.iloc[-1]) else None
+
+    dist_20ma = ((price - ma20) / ma20) * 100.0 if ma20 > 0 else 0.0
+    dist_50ma = ((price - ma50) / ma50) * 100.0 if ma50 and ma50 > 0 else None
+    dist_200ma = ((price - ma200) / ma200) * 100.0 if ma200 and ma200 > 0 else None
+
+    if has_ma50:
+        # 20-day slope of 50MA (more stable than 5-day)
+        if len(ma50_s) >= 70 and np.isfinite(ma50_s.iloc[-21]) and ma50_s.iloc[-21] > 0:
+            ma50_slope_pct = ((ma50 / float(ma50_s.iloc[-21])) - 1.0) * 100.0
+        elif len(ma50_s) >= 56 and np.isfinite(ma50_s.iloc[-6]) and ma50_s.iloc[-6] > 0:
+            ma50_slope_pct = ((ma50 / float(ma50_s.iloc[-6])) - 1.0) * 100.0 * 4.0
+        else:
+            ma50_slope_pct = 0.0
+
+        above_200_ok = (ma200 is None) or (price >= ma200 * 0.97) or (ma50 >= ma200 * 0.98)
+
+        if price >= ma50 * 0.98 and ma50_slope_pct > 0.5 and above_200_ok:
+            state = "UP"
+        elif price >= ma50 * 0.95 and ma50_slope_pct >= -1.5:
+            state = "FLAT"
+        else:
+            state = "DOWN"
+    else:
+        # Recent IPO (<50 bars): anchor trend on 20MA instead of faking a 50MA
+        if len(ma20_s) >= 25 and np.isfinite(ma20_s.iloc[-6]) and ma20_s.iloc[-6] > 0:
+            short_slope = ((ma20 / float(ma20_s.iloc[-6])) - 1.0) * 100.0 * 2.0
+        elif len(close) >= 2 and float(close.iloc[0]) > 0:
+            short_slope = ((price / float(close.iloc[0])) - 1.0) * 100.0
+        else:
+            short_slope = 0.0
+        ma50_slope_pct = 0.0
+        if price >= ma20 * 0.98 and short_slope > 0.5:
+            state = "UP"
+        elif price >= ma20 * 0.95 and short_slope >= -1.5:
+            state = "FLAT"
+        else:
+            state = "DOWN"
+
     return {
-        "0.0 (High)": sh, "0.236": sh - 0.236 * d, "0.382": sh - 0.382 * d,
-        "0.5": sh - 0.5 * d, "0.618": sh - 0.618 * d, "0.786": sh - 0.786 * d,
-        "1.0 (Low)": sl,
+        "trend_state": state,
+        "ma20": round(ma20, 2),
+        "ma50": round(ma50, 2) if ma50 is not None else None,
+        "ma200": round(ma200, 2) if ma200 is not None else None,
+        "ma50_slope_pct": round(ma50_slope_pct, 2),
+        "dist_20ma_pct": round(dist_20ma, 2),
+        "dist_50ma_pct": round(dist_50ma, 2) if dist_50ma is not None else None,
+        "dist_200ma_pct": round(dist_200ma, 2) if dist_200ma is not None else None,
     }
 
 
-def compute_roc(series, period=10):
-    return ((series - series.shift(period)) / series.shift(period)) * 100
+def compute_entry_timing(df, trend_state):
+    """Evaluate red-day / pullback entry quality conditional on UP or FLAT trend.
 
+    Uses close-to-close change vs prior 14-day ATR (excluding today's range)
+    plus 5-day return context.
+    """
+    close = df["Close"]
+    price = float(close.iloc[-1])
+    prev = float(close.iloc[-2]) if len(close) >= 2 else np.nan
+    prev5 = float(close.iloc[-6]) if len(close) >= 6 else np.nan
+
+    previous_close = close.shift(1)
+    true_range = pd.concat([
+        df["High"] - df["Low"],
+        (df["High"] - previous_close).abs(),
+        (df["Low"] - previous_close).abs(),
+    ], axis=1).max(axis=1)
+    prior_atr = float(true_range.rolling(14).mean().shift(1).iloc[-1]) if len(df) >= 16 else np.nan
+
+    day_change = ((price / prev) - 1.0) * 100.0 if np.isfinite(prev) and prev > 0 else None
+    ret_5d = ((price / prev5) - 1.0) * 100.0 if np.isfinite(prev5) and prev5 > 0 else None
+    move_atr = (
+        round((price - prev) / prior_atr, 6)
+        if day_change is not None and np.isfinite(prior_atr) and prior_atr > 0
+        else None
+    )
+
+    is_red = day_change is not None and day_change < 0
+
+    if move_atr is None:
+        setup, pts = "Insufficient data", 0
+    elif trend_state == "DOWN":
+        setup, pts = "Downtrend", 0
+    elif move_atr < -2.0:
+        setup, pts = "Knife / Crash", 8
+    elif move_atr < -1.25:
+        setup, pts = "Deep Red", 23
+    elif move_atr <= -0.25:
+        setup, pts = "Sweet-Spot Red", 30
+    elif move_atr < 0:
+        setup, pts = "Mild Red", 20
+    elif move_atr <= 0.35 and ret_5d is not None and ret_5d <= -2.0:
+        setup, pts = "Multi-Day Dip", 14
+    else:
+        setup, pts = "Green / Wait", 4
+
+    return {
+        "price_as_of": df.index[-1].strftime("%Y-%m-%d"),
+        "day_change_pct": round(day_change, 2) if day_change is not None else None,
+        "ret_5d_pct": round(ret_5d, 2) if ret_5d is not None else None,
+        "day_move_atr": round(move_atr, 2) if move_atr is not None else None,
+        "is_red_day": is_red,
+        "entry_setup": setup,
+        "entry_points": pts,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  OPTIONS & EARNINGS FETCHERS
+# ═══════════════════════════════════════════════════════════════════════════
 
 def _norm_cdf(x):
-    """Standard normal CDF."""
-    from math import erf
-    return 0.5 * (1 + erf(x / sqrt(2)))
+    return 0.5 * (1.0 + erf(x / sqrt(2.0)))
 
 
 def _bs_put_delta(S, K, T, r, sigma):
-    """Black-Scholes put delta. Returns negative value (e.g. -0.17).
-    Only used to FIND the right strike — premium comes from real market bid."""
-    if T <= 0 or sigma <= 0 or S <= 0:
+    """Black-Scholes put delta (negative, e.g. -0.24) used for strike selection."""
+    if T <= 0 or sigma <= 0 or S <= 0 or K <= 0:
         return 0.0
     d1 = (log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * sqrt(T))
-    return _norm_cdf(d1) - 1
+    return _norm_cdf(d1) - 1.0
 
 
-def fetch_iv(ticker_str, cache_dir=None):
-    """
-    ATM put IV — skips expiries < 7 days out (garbage near-term IV).
-    Uses the first expiry that's 7+ days away for reliable data.
-    """
+def _find_wheel_expiry(expirations, dte_min=30, dte_max=45, min_days=14):
+    """Find the expiry closest to the midpoint of [dte_min, dte_max],
+    preferring expiries strictly inside the window."""
+    today = datetime.now().date()
+    target = (dte_min + dte_max) / 2.0
+    in_window = []
+    fallback = []
+    for exp_str in expirations:
+        try:
+            exp_date = datetime.strptime(exp_str, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        dte = (exp_date - today).days
+        if dte < min_days:
+            continue
+        diff = abs(dte - target)
+        if dte_min <= dte <= dte_max:
+            in_window.append((diff, exp_str, dte))
+        else:
+            fallback.append((diff, exp_str, dte))
+    if in_window:
+        in_window.sort(key=lambda x: x[0])
+        return in_window[0][1], in_window[0][2]
+    if fallback:
+        fallback.sort(key=lambda x: x[0])
+        return fallback[0][1], fallback[0][2]
+    return None, None
+
+
+def _pick_put_contract(puts, spot, dte, delta_min, delta_max, atm_iv=None):
+    """Select the OTM put closest to midpoint of [delta_min, delta_max] and compute yields."""
+    if puts is None or puts.empty or dte <= 0 or spot <= 0:
+        return None
+    df = puts.copy()
+    df["strike"] = pd.to_numeric(df["strike"], errors="coerce")
+    df["iv_dec"] = pd.to_numeric(df["impliedVolatility"], errors="coerce").fillna(0.0)
+    df = df.dropna(subset=["strike"])
+    if df.empty:
+        return None
+
+    T = dte / 365.0
+    r = 0.045
+    fallback_sigma = (atm_iv / 100.0) if atm_iv else 0.30
+    df["delta"] = df.apply(
+        lambda row: _bs_put_delta(
+            spot,
+            float(row["strike"]),
+            T,
+            r,
+            float(row["iv_dec"]) if float(row["iv_dec"]) > 0.03 else fallback_sigma,
+        ),
+        axis=1,
+    )
+
+    otm = df[df["strike"] < spot].copy()
+    if otm.empty:
+        otm = df.copy()
+
+    target_delta = (delta_min + delta_max) / 2.0
+    in_band = otm[(otm["delta"].abs() >= delta_min) & (otm["delta"].abs() <= delta_max)].copy()
+    if not in_band.empty:
+        pool = in_band
+    else:
+        capped = otm[otm["delta"].abs() <= delta_max].copy()
+        pool = capped if not capped.empty else otm
+
+    pool["delta_dist"] = (pool["delta"].abs() - target_delta).abs()
+    best = pool.loc[pool["delta_dist"].idxmin()]
+
+    def _safe_float(v, default=0.0):
+        num = pd.to_numeric(v, errors="coerce")
+        return float(num) if np.isfinite(num) else default
+
+    strike = float(best["strike"])
+    delta_actual = round(float(best["delta"]), 3)
+    bid = _safe_float(best.get("bid", 0))
+    ask = _safe_float(best.get("ask", 0))
+    last = _safe_float(best.get("lastPrice", 0))
+    oi = int(_safe_float(best.get("openInterest", 0)))
+    vol = int(_safe_float(best.get("volume", 0)))
+
+    if bid > 0 and ask > 0:
+        mid = (bid + ask) / 2.0
+    elif bid > 0:
+        mid = bid
+    elif last > 0:
+        mid = last
+    elif ask > 0:
+        mid = ask / 2.0
+    else:
+        mid = 0.0
+
+    otm_pct = round(((spot - strike) / spot) * 100.0, 1) if spot > 0 else 0.0
+    yield_pct = round((mid / strike) * 100.0, 2) if strike > 0 and mid > 0 else None
+    yield_month = round(yield_pct * (30.0 / dte), 2) if yield_pct is not None and dte > 0 else None
+    yield_annual = round(yield_pct * (365.0 / dte), 1) if yield_pct is not None and dte > 0 else None
+
+    return {
+        "strike": round(strike, 2),
+        "mid": round(mid, 2) if mid > 0 else None,
+        "bid": round(bid, 2),
+        "ask": round(ask, 2),
+        "delta": delta_actual,
+        "dte": dte,
+        "otm_pct": otm_pct,
+        "yield_pct": yield_pct,
+        "yield_month": yield_month,
+        "yield_annual": yield_annual,
+        "oi": oi,
+        "volume": vol,
+    }
+
+
+def fetch_wheel_options(ticker_str, delta_min=0.20, delta_max=0.30,
+                        dte_min=30, dte_max=45, cache_dir=None):
+    """Fetch 30-45 DTE ATM IV, the bucket-target wheel put, and the standardized
+    30-day 30-delta put monthly ROC benchmark in one pass."""
     try:
         if cache_dir:
             opts = load_options(cache_dir, ticker_str)
-            if not opts or not opts["expirations"]:
+            if not opts or not opts.get("expirations"):
                 return None
-            spot = opts["spot"]
+            spot = opts.get("spot")
             expirations = opts["expirations"]
         else:
             t = yf.Ticker(ticker_str)
@@ -235,68 +662,65 @@ def fetch_iv(ticker_str, cache_dir=None):
                 return None
             spot = t.fast_info.get("lastPrice") or t.info.get("regularMarketPrice")
 
-        if spot is None:
+        if spot is None or float(spot) <= 0:
+            return None
+        spot = float(spot)
+
+        trade_exp, dte = _find_wheel_expiry(expirations, dte_min=dte_min, dte_max=dte_max)
+        if trade_exp is None or dte is None or dte <= 0:
             return None
 
-        today = datetime.now().date()
-        target_exp = None
-        for exp_str in expirations:
-            exp_date = datetime.strptime(exp_str, "%Y-%m-%d").date()
-            if (exp_date - today).days >= 7:
-                target_exp = exp_str
-                break
-        if target_exp is None:
-            target_exp = expirations[-1]
-
         if cache_dir:
-            chain_data = opts["chains"].get(target_exp)
+            chain_data = opts["chains"].get(trade_exp)
             if not chain_data:
                 return None
             puts = chain_data["puts"]
         else:
-            chain = t.option_chain(target_exp)
-            puts = chain.puts
+            puts = t.option_chain(trade_exp).puts
 
-        if puts.empty:
+        if puts is None or puts.empty:
             return None
-        puts = puts.copy()
-        puts["dist"] = abs(puts["strike"] - spot)
-        atm = puts.loc[puts["dist"].idxmin()]
-        iv = float(atm["impliedVolatility"]) * 100
-        if iv < 5:
+
+        puts_clean = puts.copy()
+        puts_clean["strike"] = pd.to_numeric(puts_clean["strike"], errors="coerce")
+        puts_clean["iv_dec"] = pd.to_numeric(puts_clean["impliedVolatility"], errors="coerce").fillna(0.0)
+        puts_clean = puts_clean.dropna(subset=["strike"])
+        if puts_clean.empty:
             return None
-        return round(iv, 1)
+
+        atm_row = puts_clean.loc[(puts_clean["strike"] - spot).abs().idxmin()]
+        atm_iv_raw = float(atm_row["iv_dec"]) * 100.0
+        atm_iv = round(atm_iv_raw, 1) if atm_iv_raw >= 5.0 else None
+
+        wheel_put = _pick_put_contract(puts_clean, spot, dte, delta_min, delta_max, atm_iv=atm_iv)
+        if wheel_put is None:
+            return None
+        wheel_put["atm_iv"] = atm_iv
+        wheel_put["expiry"] = trade_exp
+
+        # Standardized 30-day 30-delta benchmark put (preferring expiry closest to 30 DTE)
+        exp30, dte30 = _find_wheel_expiry(expirations, dte_min=25, dte_max=35, min_days=14)
+        if exp30 is None:
+            exp30, dte30 = trade_exp, dte
+        if exp30 == trade_exp:
+            puts30 = puts_clean
+        elif cache_dir:
+            c30 = opts["chains"].get(exp30)
+            puts30 = c30["puts"] if c30 else puts_clean
+        else:
+            puts30 = t.option_chain(exp30).puts
+
+        p30 = _pick_put_contract(puts30, spot, dte30, 0.27, 0.33, atm_iv=atm_iv)
+        if p30 is not None:
+            p30["expiry"] = exp30
+        wheel_put["put30"] = p30
+        return wheel_put
     except Exception:
         return None
 
 
-def _find_expiry(expirations, target_days, min_days=3):
-    """Find the expiry closest to target_days from today."""
-    today = datetime.now().date()
-    best_exp, best_diff = None, 9999
-    for exp_str in expirations:
-        exp_date = datetime.strptime(exp_str, "%Y-%m-%d").date()
-        diff = (exp_date - today).days
-        if diff < min_days:
-            continue
-        if abs(diff - target_days) < best_diff:
-            best_diff = abs(diff - target_days)
-            best_exp = exp_str
-    return best_exp
-
-
 def fetch_earnings_dte(ticker_str, cache_dir=None):
-    """
-    Fetch days-to-next-earnings via yfinance.Ticker.calendar.
-    Returns (dte_int, date_str) or (None, None) if not available.
-
-    Why this matters for put selling:
-      - Elevated pre-earnings IV is actually GOOD for put selling (more premium)
-      - BUT binary gap-down risk at earnings can easily wipe out months of premium
-      - Selling a put 5 days before earnings = accepting a 5-10% gap-down tail risk
-      - The sweet spot is selling puts 2-4 weeks AFTER earnings, when IV is still
-        somewhat elevated but the binary event has passed.
-    """
+    """Fetch days-to-next-earnings. Returns (dte_int, date_str) or (None, None)."""
     if cache_dir:
         return load_earnings(cache_dir, ticker_str)
     try:
@@ -321,12 +745,8 @@ def fetch_earnings_dte(ticker_str, cache_dir=None):
             if hasattr(ed, "date"):
                 ed = ed.date()
         else:
-            try:
-                ed = datetime.strptime(str(earnings_date)[:10], "%Y-%m-%d").date()
-            except Exception:
-                return None, None
-        today = datetime.now().date()
-        dte = (ed - today).days
+            ed = datetime.strptime(str(earnings_date)[:10], "%Y-%m-%d").date()
+        dte = (ed - datetime.now().date()).days
         if dte < -1:
             return None, None
         return max(dte, 0), ed.strftime("%Y-%m-%d")
@@ -334,462 +754,135 @@ def fetch_earnings_dte(ticker_str, cache_dir=None):
         return None, None
 
 
-def fetch_trade_data(ticker_str, atm_iv_pct, target_delta=0.17, target_dte=14, cache_dir=None, max_delta=None):
-    """
-    Find the ~Δ17 put on the ~2-week expiry and compute ROC.
-    Separate from IV fetch — IV comes from fetch_iv().
-
-    max_delta: if set, prefer strikes with |Δ| <= max_delta (falls back to
-    closest-to-target when no strike clears the cap).
-    """
-    try:
-        if cache_dir:
-            opts = load_options(cache_dir, ticker_str)
-            if not opts or not opts["expirations"]:
-                return None
-            spot = opts["spot"]
-            expirations = opts["expirations"]
-        else:
-            t = yf.Ticker(ticker_str)
-            expirations = t.options
-            if not expirations:
-                return None
-            spot = t.fast_info.get("lastPrice") or t.info.get("regularMarketPrice")
-
-        if spot is None or spot <= 0:
-            return None
-        spot = float(spot)
-
-        trade_exp = _find_expiry(expirations, target_days=target_dte)
-        if trade_exp is None:
-            return None
-
-        exp_date = datetime.strptime(trade_exp, "%Y-%m-%d").date()
-        dte = (exp_date - datetime.now().date()).days
-        T = dte / 365.0
-        r = 0.05
-
-        if cache_dir:
-            chain_data = opts["chains"].get(trade_exp)
-            if not chain_data:
-                return None
-            puts = chain_data["puts"]
-        else:
-            chain = t.option_chain(trade_exp)
-            puts = chain.puts
-
-        if puts.empty:
-            return None
-
-        puts = puts.copy()
-        puts["iv_dec"] = puts["impliedVolatility"].astype(float)
-
-        # Use ATM IV as fallback for delta calc when strike IV is stale
-        fallback_sigma = (atm_iv_pct / 100) if atm_iv_pct and atm_iv_pct > 5 else 0.35
-        puts["delta"] = puts.apply(
-            lambda row: _bs_put_delta(
-                spot, float(row["strike"]), T, r,
-                float(row["iv_dec"]) if row["iv_dec"] > 0.01 else fallback_sigma
-            ),
-            axis=1
-        )
-
-        # OTM puts only
-        otm = puts[puts["strike"] < spot].copy()
-        if otm.empty:
-            otm = puts
-
-        # Find put closest to target delta
-        pool = otm
-        if max_delta is not None:
-            capped = otm[otm["delta"].abs() <= max_delta]
-            if not capped.empty:
-                pool = capped.copy()
-        pool["delta_dist"] = abs(pool["delta"] + target_delta)
-        best_idx = pool["delta_dist"].idxmin()
-        best = pool.loc[best_idx]
-
-        strike = float(best["strike"])
-        delta_actual = round(float(best["delta"]), 3)
-
-        bid = float(best.get("bid", 0))
-        if bid <= 0:
-            ask = float(best.get("ask", 0))
-            last = float(best.get("lastPrice", 0))
-            if ask > 0:
-                bid = (max(bid, 0) + ask) / 2
-            elif last > 0:
-                bid = last
-            else:
-                bid = 0
-
-        roc_pct = round((bid / strike) * 100, 2) if strike > 0 else 0
-        roc_annual = round(roc_pct * (365 / dte), 1) if dte > 0 else 0
-
-        return {
-            "strike": round(strike, 2),
-            "bid": round(bid, 2),
-            "delta": delta_actual,
-            "dte": dte,
-            "roc_pct": roc_pct,
-            "roc_annual": roc_annual,
-            "expiry": trade_exp,
-        }
-
-    except Exception:
-        return None
-
-
-def fetch_weekly_put(ticker_str, atm_iv_pct, target_delta=0.18, max_delta=0.20,
-                     target_dte=7, cache_dir=None):
-    """
-    Find the CLOSEST ~1-week-out put at ~Δ18, hard-capped at |Δ| <= 0.20
-    (nothing above 20-delta). Uses the MIDPOINT of bid/ask as the premium,
-    computes a cash-secured yield (premium / strike) and ANNUALIZES it — a
-    ~1-week option must be annualized to be comparable — then reports a
-    per-month yield (annual / 12).
-
-    Returns dict with strike / mid / delta / dte / expiry and:
-      yield_pct    : premium / strike, for THIS holding period (~1 week)
-      yield_annual : that yield annualized (× 365/dte)
-      yield_month  : per-month yield (yield_annual / 12)
-    or None if no suitable strike/quote is found.
-    """
-    try:
-        if cache_dir:
-            opts = load_options(cache_dir, ticker_str)
-            if not opts or not opts["expirations"]:
-                return None
-            spot = opts["spot"]
-            expirations = opts["expirations"]
-        else:
-            t = yf.Ticker(ticker_str)
-            expirations = t.options
-            if not expirations:
-                return None
-            spot = t.fast_info.get("lastPrice") or t.info.get("regularMarketPrice")
-
-        if spot is None or spot <= 0:
-            return None
-        spot = float(spot)
-
-        # Closest expiry to ~1 week out (min 3 days so we skip 0-2 DTE noise)
-        trade_exp = _find_expiry(expirations, target_days=target_dte, min_days=3)
-        if trade_exp is None:
-            return None
-
-        exp_date = datetime.strptime(trade_exp, "%Y-%m-%d").date()
-        dte = (exp_date - datetime.now().date()).days
-        if dte <= 0:
-            return None
-        T = dte / 365.0
-        r = 0.05
-
-        if cache_dir:
-            chain_data = opts["chains"].get(trade_exp)
-            if not chain_data:
-                return None
-            puts = chain_data["puts"]
-        else:
-            chain = t.option_chain(trade_exp)
-            puts = chain.puts
-
-        if puts.empty:
-            return None
-
-        puts = puts.copy()
-        puts["iv_dec"] = puts["impliedVolatility"].astype(float)
-        fallback_sigma = (atm_iv_pct / 100) if atm_iv_pct and atm_iv_pct > 5 else 0.35
-        puts["delta"] = puts.apply(
-            lambda row: _bs_put_delta(
-                spot, float(row["strike"]), T, r,
-                float(row["iv_dec"]) if row["iv_dec"] > 0.01 else fallback_sigma
-            ),
-            axis=1
-        )
-
-        # OTM puts only
-        otm = puts[puts["strike"] < spot].copy()
-        if otm.empty:
-            otm = puts
-
-        # Hard cap: nothing above 20-delta. Prefer strikes at/under the cap and
-        # pick the one closest to the ~18 target. Fall back to the lowest-delta
-        # strike available only if nothing clears the cap.
-        capped = otm[otm["delta"].abs() <= max_delta].copy()
-        if not capped.empty:
-            capped["delta_dist"] = (capped["delta"].abs() - target_delta).abs()
-            best = capped.loc[capped["delta_dist"].idxmin()]
-        else:
-            # No strike at or below the cap — take the closest to the cap
-            # (lowest available delta) so we still surface something, but this
-            # is the fallback, not the intended pick.
-            otm["cap_dist"] = (otm["delta"].abs() - max_delta).abs()
-            best = otm.loc[otm["cap_dist"].idxmin()]
-
-        strike = float(best["strike"])
-        delta_actual = round(float(best["delta"]), 3)
-
-        # Midpoint premium (bid+ask)/2 — fall back to last, then bid/ask alone
-        bid = float(best.get("bid", 0) or 0)
-        ask = float(best.get("ask", 0) or 0)
-        last = float(best.get("lastPrice", 0) or 0)
-        if bid > 0 and ask > 0:
-            mid = (bid + ask) / 2
-        elif ask > 0:
-            mid = ask / 2 if bid <= 0 else (bid + ask) / 2
-        elif bid > 0:
-            mid = bid
-        elif last > 0:
-            mid = last
-        else:
-            return None
-        if mid <= 0 or strike <= 0:
-            return None
-
-        yield_pct = round((mid / strike) * 100, 3)
-        yield_annual = round(yield_pct * (365 / dte), 1) if dte > 0 else 0
-        yield_month = round(yield_annual / 12, 2)
-
-        return {
-            "strike": round(strike, 2),
-            "mid": round(mid, 2),
-            "delta": delta_actual,
-            "dte": dte,
-            "expiry": trade_exp,
-            "yield_pct": yield_pct,
-            "yield_annual": yield_annual,
-            "yield_month": yield_month,
-        }
-
-    except Exception:
-        return None
-
-
 # ═══════════════════════════════════════════════════════════════════════════
-#  NDX DERIVATIVES: 1st derivative (momentum/velocity) + 2nd (acceleration)
+#  SCORING & RISK FACTOR
 # ═══════════════════════════════════════════════════════════════════════════
 
-def compute_ndx_derivatives(ndx_close):
-    """
-    NDX  = price level (the index itself)
-    NDX' = 1st derivative = ROC = velocity = how fast NDX is moving
-    NDX''= 2nd derivative = change in velocity = acceleration
-           Positive accel + positive momentum = ideal put selling environment
-           Negative accel even w/ positive momentum = momentum fading, be selective
-    Uses absolute difference for 2nd derivative (not ROC of ROC, which blows up
-    near zero-crossings).
-    """
-    roc_10 = compute_roc(ndx_close, 10)
-    roc_21 = compute_roc(ndx_close, 21)
-    # 2nd derivative: absolute change in ROC over 5 days (in percentage points)
-    accel_10 = roc_10 - roc_10.shift(5)
-    accel_21 = roc_21 - roc_21.shift(5)
-    return {
-        "ndx_roc_10": roc_10, "ndx_roc_21": roc_21,
-        "ndx_accel_10": accel_10, "ndx_accel_21": accel_21,
-    }
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-#  SCORING
-# ═══════════════════════════════════════════════════════════════════════════
-
-def compute_entry_timing(df, above_cloud):
-    """Heuristic red-day preference, conditional on an intact medium-term trend.
-
-    Measure the latest bar against the prior close (not today's open). Use
-    the prior 14 bars' mean true range so today's selloff cannot inflate its
-    own volatility baseline. Thresholds are heuristics, not backtested edges.
-    """
-    close = df["Close"]
-    price, previous = float(close.iloc[-1]), float(close.iloc[-2])
-    ma50 = close.rolling(50).mean()
-    trend_intact = bool(above_cloud and price > ma50.iloc[-1]
-                        and ma50.iloc[-1] > ma50.iloc[-6])
-    previous_close = close.shift(1)
-    true_range = pd.concat([
-        df["High"] - df["Low"],
-        (df["High"] - previous_close).abs(),
-        (df["Low"] - previous_close).abs(),
-    ], axis=1).max(axis=1)
-    prior_atr = float(true_range.rolling(14).mean().shift(1).iloc[-1])
-    day_change = (price / previous - 1) * 100 if np.isfinite(previous) and previous > 0 else None
-    move_atr = ((price - previous) / prior_atr
-                if day_change is not None and np.isfinite(prior_atr) and prior_atr > 0 else None)
-    # Stabilize inclusive thresholds against floating-point price arithmetic.
-    if move_atr is not None:
-        move_atr = round(move_atr, 10)
-    points = 0
-    if move_atr is None:
-        setup = "Insufficient data"
-    elif not trend_intact:
-        setup = "Trend not intact"
-    elif move_atr >= 0:
-        setup = "Awaiting pullback"
-    elif move_atr < -1.5:
-        setup = "Large selloff"
-    elif move_atr < -1:
-        setup, points = "Deep pullback", 4
-    elif move_atr <= -0.25:
-        setup, points = "Orderly pullback", 10
+def classify_iv_elevation(iv, hv_base):
+    """Ticker-relative IV elevation via IV / realized-vol ratio."""
+    if iv is None or hv_base is None or hv_base <= 0:
+        return None, "N/A"
+    ratio = round(iv / hv_base, 2)
+    if ratio >= 1.25:
+        status = "HIGH"
+    elif ratio >= 1.05:
+        status = "ELEVATED"
+    elif ratio >= 0.85:
+        status = "NORMAL"
     else:
-        setup, points = "Small pullback", 4
-    return {
-        "price_as_of": df.index[-1].strftime("%Y-%m-%d"),
-        "day_change_pct": day_change,
-        "day_move_atr": move_atr,
-        "trend_intact": trend_intact,
-        "entry_setup": setup,
-        "entry_points": points,
-    }
+        status = "CHEAP"
+    return ratio, status
 
 
 def put_sell_score(row):
+    """Transparent 0-100 CSP score built from 4 pillars (minus earnings penalty).
+
+      1. Trend (0-25):         UP=25, FLAT=20, DOWN=4
+      2. Red-Day Entry (0-30): Sweet-spot red=30, deep red=23, mild red=20,
+                               multi-day dip=14, crash=8, green=4, downtrend=0
+      3. IV / IV Rank (0-25):  IV Rank (0-15) + Ticker-relative IV/HV (0-10)
+      4. 30-45d Yield (0-20):  Monthly cash-secured put ROC at target delta
+      - Earnings Penalty:      -20 if <=7d, -10 if earnings fall before expiry
+
+    Returns (total_score, breakdown_dict).
     """
-    Score 0-100: 90% of the original setup score plus 0-10 entry points.
-    Reserve room for timing so capped base scores still favor pullbacks.
-    Original setup weights (max swing):
-      Cloud:  +20/-15  (35pt) — THE dominant signal
-      RSI:    +12/-10  (22pt)
-      IV:     +10/-3   (13pt)
-      Fibs:   +8/+5    (13pt)
-      f′:     +6/-8    (14pt)
-      f″:     +5/-6    (11pt) — useful but noisy, kept moderate
-      vs NDX: +6/-4    (10pt)
-      50MA:   +5       (5pt)
-      ROC:    +6/-3    (9pt)
-    """
-    score = 50
+    trend_state = row.get("trend_state", "FLAT")
+    if trend_state == "UP":
+        trend_pts = 25
+    elif trend_state == "FLAT":
+        trend_pts = 20
+    else:
+        trend_pts = 4
 
-    # ── ICHIMOKU CLOUD (strongest signal) ──
-    if row.get("above_cloud"): score += 20
-    elif row.get("in_cloud"): score += 5
-    else: score -= 15  # BELOW cloud = bearish, big penalty
+    entry_pts = int(row.get("entry_points", 0))
 
-    # ── RSI sweet spot ──
-    rsi = row.get("RSI_14", 50)
-    if 30 <= rsi <= 45: score += 12
-    elif 25 <= rsi < 30: score += 8
-    elif 45 < rsi <= 55: score += 4
-    elif rsi < 25: score -= 10
-    elif rsi > 70: score -= 5
+    # IV Elevation (0-25): blend IV Rank (0-15) + IV/HV ratio (0-10)
+    iv_rank = row.get("iv_rank")
+    iv_hv = row.get("iv_hv_ratio")
+    if iv_rank is None and iv_hv is None:
+        iv_pts = 12
+    else:
+        if iv_rank is None:
+            ivr_pts = 8
+        elif iv_rank >= 70:
+            ivr_pts = 15
+        elif iv_rank >= 50:
+            ivr_pts = 12
+        elif iv_rank >= 30:
+            ivr_pts = 8
+        elif iv_rank >= 15:
+            ivr_pts = 5
+        else:
+            ivr_pts = 2
 
-    # ── Fib support proximity ──
-    if abs(row.get("dist_to_fib_618_pct", 999)) < 2: score += 8
-    elif abs(row.get("dist_to_fib_618_pct", 999)) < 5: score += 4
-    if abs(row.get("dist_to_fib_50_pct", 999)) < 2: score += 5
+        if iv_hv is None:
+            ratio_pts = 5
+        elif iv_hv >= 1.25:
+            ratio_pts = 10
+        elif iv_hv >= 1.10:
+            ratio_pts = 8
+        elif iv_hv >= 0.95:
+            ratio_pts = 5
+        else:
+            ratio_pts = 2
 
-    # ── Velocity (f′) ──
-    roc = row.get("ROC_10", 0)
-    if 0 < roc <= 5: score += 6
-    elif -3 <= roc <= 0: score += 2
-    elif roc > 10: score -= 2
-    elif -10 <= roc < -3: score -= 4
-    elif roc < -10: score -= 8
+        iv_pts = ivr_pts + ratio_pts
 
-    # ── Acceleration (f″) — moderate weight, noisy signal ──
-    accel = row.get("accel", 0)
-    if accel > 3: score += 5
-    elif accel > 1: score += 3
-    elif 0 < accel <= 1: score += 1
-    elif -3 <= accel < 0: score -= 3
-    elif accel < -3: score -= 6
+    y_ann = row.get("opt_yield_annual")
+    if y_ann is None:
+        yield_pts = 10
+    elif y_ann >= 25.0:
+        yield_pts = 20
+    elif y_ann >= 18.0:
+        yield_pts = 16
+    elif y_ann >= 12.0:
+        yield_pts = 12
+    elif y_ann >= 8.0:
+        yield_pts = 8
+    else:
+        yield_pts = 4
 
-    # ── NDX relative strength ──
-    rel = row.get("ndx_rel_strength", 0)
-    if rel > 2: score += 6
-    elif rel > 0: score += 3
-    elif rel < -5: score -= 4
-
-    # ── 50MA proximity ──
-    ma_dist = row.get("dist_50ma_pct", 0)
-    if -5 <= ma_dist <= 0: score += 5
-    elif ma_dist > 0: score += 2
-
-    # ── Implied Volatility ──
-    iv = row.get("iv")
-    if iv is not None:
-        if iv >= 60: score += 10
-        elif iv >= 45: score += 7
-        elif iv >= 30: score += 4
-        elif iv < 20: score -= 3
-
-    # ── Actual put ROC ──
-    opt_roc = row.get("opt_roc")
-    if opt_roc is not None:
-        if opt_roc >= 2.0: score += 6
-        elif opt_roc >= 1.0: score += 3
-        elif opt_roc < 0.3: score -= 3
-
-    # ── Earnings proximity (gap risk penalty only) ──
-    # For put selling the picture is more nuanced than LEAPS:
-    #  - Elevated pre-earnings IV = more premium = GOOD for the seller
-    #  - BUT binary gap-down risk at the print can wipe out months of premium
-    #  - The right move is usually to sell puts 1-3 weeks AFTER earnings
-    #    when IV is still elevated but the binary event has passed
     earnings_dte = row.get("earnings_dte")
+    opt_dte = row.get("opt_dte") or 38
+    ern_pen = 0
     if earnings_dte is not None:
-        if earnings_dte <= 3: score -= 12   # imminent print, don't sell puts right now
-        elif earnings_dte <= 7: score -= 8  # still too close — gap risk dominates premium
-        elif earnings_dte <= 14: score -= 3 # acceptable if IV is juicy, but be careful
-        # 15-30d: no penalty, this is often the sweet spot for elevated IV without binary risk
+        if earnings_dte <= 7:
+            ern_pen = -20
+        elif earnings_dte <= opt_dte:
+            ern_pen = -10
 
-    return round(0.9 * max(0, min(100, score)) + row.get("entry_points", 0))
+    total = max(0, min(100, trend_pts + entry_pts + iv_pts + yield_pts + ern_pen))
+    breakdown = {
+        "trend": trend_pts,
+        "entry": entry_pts,
+        "iv": iv_pts,
+        "yield": yield_pts,
+        "earnings": ern_pen,
+    }
+    return total, breakdown
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  MAIN ANALYSIS
 # ═══════════════════════════════════════════════════════════════════════════
 
-def fetch_and_analyze(watchlist_items, period="9mo", skip_iv=False,
-                      skip_earnings=False,
-                      min_price=None, max_price=None, cache_dir=None):
+def fetch_and_analyze(watchlist_items, period="1y", skip_iv=False,
+                      skip_earnings=False, min_price=None, max_price=None,
+                      cache_dir=None):
     source = "cache" if cache_dir else "yfinance"
-    print(f"Fetching data for {len(watchlist_items)} tickers (source: {source})...")
-
-    # NDX
-    if cache_dir:
-        ndx = load_price(cache_dir, "^IXIC")
-        if ndx is None:
-            print("WARNING: NDX not in cache, fetching live...")
-            ndx = yf.download("^IXIC", period=period, progress=False)
-    else:
-        ndx = yf.download("^IXIC", period=period, progress=False)
-    if isinstance(ndx.columns, pd.MultiIndex):
-        ndx.columns = ndx.columns.droplevel(1)
-    ndx_close = ndx["Close"]
-    ndx_derivs = compute_ndx_derivatives(ndx_close)
-
-    def safe_last(s):
-        try:
-            v = float(s.iloc[-1])
-            return round(v, 2) if not np.isnan(v) else 0.0
-        except: return 0.0
-
-    ndx_snapshot = {
-        "price": safe_last(ndx_close),
-        "roc_10": safe_last(ndx_derivs["ndx_roc_10"]),
-        "roc_21": safe_last(ndx_derivs["ndx_roc_21"]),
-        "accel_10": safe_last(ndx_derivs["ndx_accel_10"]),
-        "accel_21": safe_last(ndx_derivs["ndx_accel_21"]),
-    }
-    print(f"  NDX {ndx_snapshot['price']:.0f}  "
-          f"Momentum(10d):{ndx_snapshot['roc_10']:+.2f}%  "
-          f"Accel:{ndx_snapshot['accel_10']:+.2f}  |  "
-          f"Momentum(21d):{ndx_snapshot['roc_21']:+.2f}%  "
-          f"Accel:{ndx_snapshot['accel_21']:+.2f}")
+    print(f"Scanning {len(watchlist_items)} tickers (source: {source})...")
 
     results = []
     chart_data = {}
-    ndx_roc_20 = compute_roc(ndx_close, 20)
+    iv_history = _load_or_update_iv_history([x["symbol"] for x in watchlist_items]) if not skip_iv else {}
 
-    for i, item in enumerate(watchlist_items):
+    for i, raw_item in enumerate(watchlist_items):
+        item = _enrich_item_with_bucket(dict(raw_item), DEFAULT_BUCKETS) if "delta_min" not in raw_item else raw_item
         ticker = item["symbol"]
         sector = item.get("sector", "")
         notes = item.get("notes", "")
         try:
-            print(f"  [{i+1}/{len(watchlist_items)}] {ticker}...", end=" ", flush=True)
+            print(f"  [{i+1}/{len(watchlist_items)}] {ticker:<5}", end=" ", flush=True)
             if cache_dir:
                 df = load_price(cache_dir, ticker)
                 if df is None:
@@ -799,17 +892,15 @@ def fetch_and_analyze(watchlist_items, period="9mo", skip_iv=False,
                 df = yf.download(ticker, period=period, progress=False)
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.droplevel(1)
-            if len(df) < 60:
+            if df is None or len(df) < 20:
                 print("SKIP (insufficient data)")
                 continue
 
-            close = df["Close"]
+            close = df["Close"].dropna()
             price = float(close.iloc[-1])
-
-            if np.isnan(price) or price <= 0:
-                print("SKIP (bad price data)")
+            if not np.isfinite(price) or price <= 0:
+                print("SKIP (bad price)")
                 continue
-
             if min_price and price < min_price:
                 print(f"SKIP (${price:.2f} < ${min_price})")
                 continue
@@ -817,550 +908,930 @@ def fetch_and_analyze(watchlist_items, period="9mo", skip_iv=False,
                 print(f"SKIP (${price:.2f} > ${max_price})")
                 continue
 
-            df["RSI_14"] = compute_rsi(close)
-            rsi_val = float(df["RSI_14"].iloc[-1])
-            df["ROC_10"] = compute_roc(close, 10)
-            df["ROC_21"] = compute_roc(close, 21)
-            roc_10 = float(df["ROC_10"].iloc[-1])
-            roc_21 = float(df["ROC_21"].iloc[-1])
-            # Per-stock acceleration: change in 10d ROC over 5 days (pp)
-            accel_series = df["ROC_10"] - df["ROC_10"].shift(5)
-            accel = float(accel_series.iloc[-1]) if not np.isnan(accel_series.iloc[-1]) else 0.0
-            df["MA_20"] = close.rolling(20).mean()
-            df["MA_50"] = close.rolling(50).mean()
-            ma50 = float(df["MA_50"].iloc[-1]) if not np.isnan(df["MA_50"].iloc[-1]) else price
-            dist_50ma = ((price - ma50) / ma50) * 100
+            df = df.copy()
+            df["MA_20"] = df["Close"].rolling(20).mean()
+            df["MA_50"] = df["Close"].rolling(50).mean()
+            df["MA_200"] = df["Close"].rolling(200).mean()
+            df["RSI_14"] = compute_rsi(df["Close"])
 
-            tenkan, kijun, senkou_a, senkou_b, _ = compute_ichimoku(df)
-            df["tenkan"], df["kijun"] = tenkan, kijun
-            df["senkou_a"], df["senkou_b"] = senkou_a, senkou_b
-            sa = float(senkou_a.iloc[-1]) if not np.isnan(senkou_a.iloc[-1]) else price
-            sb = float(senkou_b.iloc[-1]) if not np.isnan(senkou_b.iloc[-1]) else price
-            above_cloud = price > max(sa, sb)
-            in_cloud = min(sa, sb) <= price <= max(sa, sb)
+            trend = compute_trend(df)
+            entry = compute_entry_timing(df, trend["trend_state"])
+            rsi_val = float(df["RSI_14"].iloc[-1]) if np.isfinite(df["RSI_14"].iloc[-1]) else 50.0
 
-            fib_levels = compute_fibonacci_levels(df)
-            dist_fib_618 = ((price - fib_levels["0.618"]) / fib_levels["0.618"]) * 100
-            dist_fib_50 = ((price - fib_levels["0.5"]) / fib_levels["0.5"]) * 100
+            hv_20 = compute_realized_vol(df["Close"], 20)
+            hv_60 = compute_realized_vol(df["Close"], 60)
+            if hv_20 is not None and hv_60 is not None:
+                hv_base = round(0.6 * hv_20 + 0.4 * hv_60, 1)
+            else:
+                hv_base = hv_20 or hv_60
 
-            ticker_roc_20 = compute_roc(close, 20)
-            common = ticker_roc_20.index.intersection(ndx_roc_20.index)
-            ndx_rel = float(ticker_roc_20.loc[common[-1]]) - float(ndx_roc_20.loc[common[-1]]) if len(common) > 0 else 0.0
+            opt = (
+                fetch_wheel_options(
+                    ticker,
+                    delta_min=item["delta_min"],
+                    delta_max=item["delta_max"],
+                    dte_min=item["dte_min"],
+                    dte_max=item["dte_max"],
+                    cache_dir=cache_dir,
+                )
+                if not skip_iv
+                else None
+            )
 
-            iv = fetch_iv(ticker, cache_dir=cache_dir) if not skip_iv else None
-            trade = fetch_trade_data(ticker, iv, cache_dir=cache_dir) if not skip_iv else None
-            opt_strike = trade["strike"] if trade else None
-            opt_bid = trade["bid"] if trade else None
-            opt_delta = trade["delta"] if trade else None
-            opt_dte = trade["dte"] if trade else None
-            opt_roc = trade["roc_pct"] if trade else None
-            opt_roc_annual = trade["roc_annual"] if trade else None
-            opt_expiry = trade["expiry"] if trade else None
+            iv = opt["atm_iv"] if opt else None
+            iv_hv_ratio, iv_status = classify_iv_elevation(iv, hv_base)
+            cached_ivs = list((iv_history.get(ticker) or {}).values())
+            iv_rank, iv_low, iv_high, iv_rank_src = compute_iv_rank(iv, df["Close"], cached_ivs)
+            p30 = opt.get("put30") if opt else None
 
-            # Closest ~1-week-out Δ≤20 put, midpoint premium, per-month yield
-            wk = fetch_weekly_put(ticker, iv, cache_dir=cache_dir) if not skip_iv else None
-            wk_strike = wk["strike"] if wk else None
-            wk_mid = wk["mid"] if wk else None
-            wk_delta = wk["delta"] if wk else None
-            wk_dte = wk["dte"] if wk else None
-            wk_expiry = wk["expiry"] if wk else None
-            wk_yield_month = wk["yield_month"] if wk else None
-            wk_yield_annual = wk["yield_annual"] if wk else None
-            wk_yield_pct = wk["yield_pct"] if wk else None
-
-            # Earnings proximity — fetch unless caller opted out
-            earnings_dte, earnings_date = fetch_earnings_dte(ticker, cache_dir=cache_dir) if not skip_earnings else (None, None)
+            earnings_dte, earnings_date = (
+                fetch_earnings_dte(ticker, cache_dir=cache_dir)
+                if not skip_earnings
+                else (None, None)
+            )
+            opt_dte = opt["dte"] if opt else None
+            earnings_before_exp = bool(
+                earnings_dte is not None and opt_dte is not None and earnings_dte <= opt_dte
+            )
 
             row = {
-                "ticker": ticker, "sector": sector, "notes": notes,
-                "price": price, "RSI_14": rsi_val,
-                "ROC_10": roc_10, "ROC_21": roc_21, "accel": accel,
-                "dist_50ma_pct": dist_50ma,
-                "above_cloud": above_cloud, "in_cloud": in_cloud,
-                "cloud_status": "ABOVE" if above_cloud else ("IN" if in_cloud else "BELOW"),
-                "dist_to_fib_618_pct": dist_fib_618,
-                "dist_to_fib_50_pct": dist_fib_50,
-                "ndx_rel_strength": ndx_rel,
+                "ticker": ticker,
+                "risk_bucket": item["risk_bucket"],
+                "bucket_label": item["bucket_label"],
+                "target_allocation_pct": item.get("target_allocation_pct", ""),
+                "sector": sector,
+                "notes": notes,
+                "delta_band": f"{item['delta_min']:.2f}-{item['delta_max']:.2f}",
+                "dte_band": f"{item['dte_min']}-{item['dte_max']}",
+                "price": round(price, 2),
+                "rsi": round(rsi_val, 1),
+                "hv_20": hv_20,
+                "hv_60": hv_60,
+                "hv_base": hv_base,
                 "iv": iv,
-                "opt_strike": opt_strike, "opt_bid": opt_bid,
-                "opt_delta": opt_delta, "opt_dte": opt_dte,
-                "opt_roc": opt_roc, "opt_roc_annual": opt_roc_annual,
-                "opt_expiry": opt_expiry,
-                "wk_strike": wk_strike, "wk_mid": wk_mid,
-                "wk_delta": wk_delta, "wk_dte": wk_dte,
-                "wk_expiry": wk_expiry,
-                "wk_yield_month": wk_yield_month,
-                "wk_yield_annual": wk_yield_annual,
-                "wk_yield_pct": wk_yield_pct,
+                "iv_hv_ratio": iv_hv_ratio,
+                "iv_status": iv_status,
+                "iv_rank": iv_rank,
+                "iv_low": iv_low,
+                "iv_high": iv_high,
+                "iv_rank_src": iv_rank_src,
+                "opt_strike": opt["strike"] if opt else None,
+                "opt_mid": opt["mid"] if opt else None,
+                "opt_bid": opt["bid"] if opt else None,
+                "opt_ask": opt["ask"] if opt else None,
+                "opt_delta": opt["delta"] if opt else None,
+                "opt_dte": opt_dte,
+                "opt_expiry": opt["expiry"] if opt else None,
+                "opt_otm_pct": opt["otm_pct"] if opt else None,
+                "opt_yield_pct": opt["yield_pct"] if opt else None,
+                "opt_yield_month": opt["yield_month"] if opt else None,
+                "opt_yield_annual": opt["yield_annual"] if opt else None,
+                "opt_oi": opt["oi"] if opt else None,
+                "p30_strike": p30["strike"] if p30 else None,
+                "p30_mid": p30["mid"] if p30 else None,
+                "p30_delta": p30["delta"] if p30 else None,
+                "p30_dte": p30["dte"] if p30 else None,
+                "p30_expiry": p30["expiry"] if p30 else None,
+                "p30_roc_pct": p30["yield_pct"] if p30 else None,
+                "p30_roc_month": p30["yield_month"] if p30 else None,
                 "earnings_dte": earnings_dte,
                 "earnings_date": earnings_date,
-                "fib_levels": fib_levels,
+                "earnings_before_exp": earnings_before_exp,
             }
-            row.update(compute_entry_timing(df, above_cloud))
-            row["score"] = put_sell_score(row)
+            row.update(trend)
+            row.update(entry)
+            score, breakdown = put_sell_score(row)
+            row["score"] = score
+            row["score_breakdown"] = breakdown
             results.append(row)
 
-            cdf = df.tail(150).copy()
+            # Up to 260 trading days (~1Y) for Lightweight Charts
+            cdf = df.tail(260).copy()
+            candles = []
+            volumes = []
+            ma20_pts, ma50_pts, ma200_pts = [], [], []
+            for dt, r_bar in cdf.iterrows():
+                t_str = dt.strftime("%Y-%m-%d")
+                o, h, l, c = float(r_bar["Open"]), float(r_bar["High"]), float(r_bar["Low"]), float(r_bar["Close"])
+                if not (np.isfinite(o) and np.isfinite(h) and np.isfinite(l) and np.isfinite(c)):
+                    continue
+                candles.append({"time": t_str, "open": round(o, 2), "high": round(h, 2), "low": round(l, 2), "close": round(c, 2)})
+                v_val = int(r_bar["Volume"]) if np.isfinite(r_bar["Volume"]) else 0
+                volumes.append({
+                    "time": t_str,
+                    "value": v_val,
+                    "color": "rgba(38, 166, 154, 0.28)" if c >= o else "rgba(239, 83, 80, 0.28)",
+                })
+                if np.isfinite(r_bar["MA_20"]):
+                    ma20_pts.append({"time": t_str, "value": round(float(r_bar["MA_20"]), 2)})
+                if np.isfinite(r_bar["MA_50"]):
+                    ma50_pts.append({"time": t_str, "value": round(float(r_bar["MA_50"]), 2)})
+                if np.isfinite(r_bar["MA_200"]):
+                    ma200_pts.append({"time": t_str, "value": round(float(r_bar["MA_200"]), 2)})
+
             chart_data[ticker] = {
-                "dates": [d.strftime("%Y-%m-%d") for d in cdf.index],
-                "open": [round(float(x), 2) for x in cdf["Open"]],
-                "high": [round(float(x), 2) for x in cdf["High"]],
-                "low": [round(float(x), 2) for x in cdf["Low"]],
-                "close": [round(float(x), 2) for x in cdf["Close"]],
-                "volume": [int(x) for x in cdf["Volume"]],
-                "rsi": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["RSI_14"]],
-                "tenkan": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["tenkan"]],
-                "kijun": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["kijun"]],
-                "senkou_a": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["senkou_a"]],
-                "senkou_b": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["senkou_b"]],
-                "ma20": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["MA_20"]],
-                "ma50": [round(float(x), 2) if not np.isnan(x) else None for x in cdf["MA_50"]],
-                "fib_levels": {k: round(v, 2) for k, v in fib_levels.items()},
-                "score": row["score"], "iv": iv,
-                "opt_strike": opt_strike, "opt_bid": opt_bid,
-                "opt_delta": opt_delta, "opt_dte": opt_dte,
-                "opt_roc": opt_roc, "opt_roc_annual": opt_roc_annual,
-                "wk_strike": wk_strike, "wk_mid": wk_mid,
-                "wk_delta": wk_delta, "wk_dte": wk_dte,
-                "wk_expiry": wk_expiry,
-                "wk_yield_month": wk_yield_month,
-                "wk_yield_annual": wk_yield_annual,
-                "wk_yield_pct": wk_yield_pct,
-                "earnings_dte": earnings_dte,
-                "earnings_date": earnings_date,
+                "candles": candles,
+                "volumes": volumes,
+                "ma20": ma20_pts,
+                "ma50": ma50_pts,
+                "ma200": ma200_pts,
             }
 
-            iv_s = f"IV:{iv:.0f}%" if iv else "IV:—"
-            roc_s = f"ROC:{opt_roc:.1f}%" if opt_roc else ""
-            wk_s = f"1wk/mo:{wk_yield_month:.1f}%" if wk_yield_month is not None else ""
-            ern_s = f"ERN:{earnings_dte}d" if earnings_dte is not None and earnings_dte <= 14 else ""
-            print(f"OK (score:{row['score']}  {iv_s}  {roc_s}  {wk_s}  {ern_s})")
+            iv_s = f"IV:{iv:.0f}%(IVR:{iv_rank})" if iv is not None and iv_rank is not None else "IV:—"
+            y_s = f"30dΔ30:{p30['yield_month']:.1f}%/mo" if p30 and p30.get("yield_month") is not None else ""
+            b_short = "Blue" if item["risk_bucket"] == "blue_chip" else "Med "
+            print(f"OK  score:{score:2d}  {b_short}  {trend['trend_state']:<4}  {entry['entry_setup']:<14}  {iv_s:<16} {y_s}")
 
         except Exception as e:
             print(f"ERROR: {e}")
 
-    results.sort(key=lambda x: x["score"], reverse=True)
-    return results, chart_data, ndx_snapshot
+    results.sort(key=lambda x: (x["score"], x["risk_bucket"] == "blue_chip"), reverse=True)
+    return results, chart_data
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  HTML DASHBOARD
+#  HTML DASHBOARD (TradingView Lightweight Charts)
 # ═══════════════════════════════════════════════════════════════════════════
 
-def generate_html(results, chart_data, ndx_snapshot):
-    table_json = json.dumps([{
-        "ticker": r["ticker"], "sector": r.get("sector", ""),
-        "notes": r.get("notes", ""),
-        "price": round(r["price"], 2), "score": r["score"],
-        "dayChange": r.get("day_change_pct"),
-        "dayMoveAtr": r.get("day_move_atr"),
-        "priceAsOf": r.get("price_as_of"),
-        "entrySetup": r.get("entry_setup", "Insufficient data"),
-        "entryPoints": r.get("entry_points", 0),
-        "rsi": round(r["RSI_14"], 1),
-        "roc10": round(r["ROC_10"], 1), "roc21": round(r["ROC_21"], 1),
-        "accel": round(r.get("accel", 0), 2),
-        "cloud": r["cloud_status"],
-        "dist50ma": round(r["dist_50ma_pct"], 1),
-        "distFib618": round(r["dist_to_fib_618_pct"], 1),
-        "ndxRel": round(r["ndx_rel_strength"], 1),
-        "iv": r["iv"],
-        "optStrike": r.get("opt_strike"),
-        "optBid": r.get("opt_bid"),
-        "optDelta": r.get("opt_delta"),
-        "optDte": r.get("opt_dte"),
-        "optRoc": r.get("opt_roc"),
-        "optRocAnnual": r.get("opt_roc_annual"),
-        "optExpiry": r.get("opt_expiry"),
-        "wkStrike": r.get("wk_strike"),
-        "wkMid": r.get("wk_mid"),
-        "wkDelta": r.get("wk_delta"),
-        "wkDte": r.get("wk_dte"),
-        "wkExpiry": r.get("wk_expiry"),
-        "wkYieldMonth": r.get("wk_yield_month"),
-        "wkYieldAnnual": r.get("wk_yield_annual"),
-        "wkYieldPct": r.get("wk_yield_pct"),
-        "earningsDte": r.get("earnings_dte"),
-        "earningsDate": r.get("earnings_date"),
-    } for r in results])
-
+def generate_html(results, chart_data):
+    table_json = json.dumps(results)
     charts_json = json.dumps(chart_data)
-    ndx_json = json.dumps(ndx_snapshot)
+    generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    n_total = len(results)
+    n_blue = sum(1 for r in results if r["risk_bucket"] == "blue_chip")
+    n_med = sum(1 for r in results if r["risk_bucket"] == "medium_risk")
+    n_actionable = sum(1 for r in results if r["score"] >= 70 and r["is_red_day"] and r["trend_state"] in ("UP", "FLAT"))
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Put Selling Scanner v2</title>
+<title>CSP Wheel Scanner</title>
+<script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap');
+  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
   :root {{
-    --bg: #0a0a0f; --surface: #12121a; --surface2: #1a1a26;
-    --border: #2a2a3a; --text: #e0e0e8; --text-dim: #7a7a8e;
-    --green: #00e676; --green-dim: #00e67633;
-    --red: #ff5252; --red-dim: #ff525233;
-    --amber: #ffab40; --amber-dim: #ffab4033;
-    --blue: #448aff; --purple: #b388ff; --cyan: #18ffff;
+    --bg: #0b0e14;
+    --surface: #111621;
+    --surface2: #171d2b;
+    --border: #232b3d;
+    --text: #e6ecf5;
+    --text-dim: #7f8ca3;
+    --green: #26a69a;
+    --green-bright: #34d399;
+    --green-bg: rgba(52, 211, 153, 0.12);
+    --red: #ef5350;
+    --red-bright: #f87171;
+    --red-bg: rgba(248, 113, 113, 0.12);
+    --amber: #f59e0b;
+    --amber-bg: rgba(245, 158, 11, 0.13);
+    --blue: #60a5fa;
+    --blue-bg: rgba(96, 165, 250, 0.13);
+    --purple: #a78bfa;
+    --purple-bg: rgba(167, 139, 250, 0.13);
   }}
-  * {{ margin:0; padding:0; box-sizing:border-box; }}
-  body {{ background:var(--bg); color:var(--text); font-family:'JetBrains Mono',monospace; font-size:13px; overflow-x:hidden; }}
+  * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+  body {{
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 13px;
+    overflow: hidden;
+  }}
+  .mono {{ font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }}
 
-  .header {{ padding:12px 20px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; background:var(--surface); flex-wrap:wrap; gap:8px; }}
-  .header h1 {{ font-family:'Space Grotesk',sans-serif; font-size:18px; font-weight:700; color:var(--green); letter-spacing:-0.5px; }}
-  .ndx-strip {{ display:flex; gap:4px; align-items:center; flex-wrap:wrap; }}
-  .ndx-chip {{ background:var(--surface2); border:1px solid var(--border); border-radius:4px; padding:3px 8px; font-size:11px; display:flex; flex-direction:column; align-items:center; gap:0; min-width:85px; }}
-  .ndx-chip .label {{ font-size:8px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.5px; }}
-  .ndx-chip .val {{ font-size:12px; font-weight:600; }}
-  .header .meta {{ color:var(--text-dim); font-size:11px; }}
+  /* Header */
+  .header {{
+    height: 54px;
+    padding: 0 20px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }}
+  .header-left {{ display: flex; align-items: center; gap: 14px; }}
+  .brand {{ font-size: 16px; font-weight: 700; letter-spacing: -0.3px; color: var(--text); }}
+  .brand span {{ color: var(--green-bright); }}
+  .strategy-tag {{
+    font-size: 11px; color: var(--text-dim); background: var(--surface2);
+    border: 1px solid var(--border); padding: 3px 9px; border-radius: 99px;
+  }}
+  .summary-pills {{ display: flex; gap: 8px; align-items: center; }}
+  .sum-pill {{
+    font-size: 11px; padding: 3px 10px; border-radius: 6px;
+    background: var(--surface2); border: 1px solid var(--border); color: var(--text-dim);
+  }}
+  .sum-pill strong {{ color: var(--text); font-weight: 600; }}
+  .sum-pill.hot {{ background: var(--green-bg); border-color: rgba(52,211,153,0.3); color: var(--green-bright); }}
+  .sum-pill.hot strong {{ color: var(--green-bright); }}
+  .header-meta {{ font-size: 11px; color: var(--text-dim); }}
 
-  .layout {{ display:grid; grid-template-columns:640px 1fr; height:calc(100vh - 60px); }}
+  /* Main Split */
+  .layout {{
+    display: grid;
+    grid-template-columns: 680px 1fr;
+    height: calc(100vh - 54px);
+  }}
 
-  .table-panel {{ border-right:1px solid var(--border); overflow-y:auto; display:flex; flex-direction:column; }}
-  .table-panel::-webkit-scrollbar {{ width:4px; }}
-  .table-panel::-webkit-scrollbar-thumb {{ background:var(--border); border-radius:2px; }}
+  /* Left Table Panel */
+  .table-panel {{
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--bg);
+  }}
+  .filter-bar {{
+    padding: 10px 12px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }}
+  .search-input {{
+    width: 112px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 5px 9px;
+    border-radius: 6px;
+    font-size: 12px;
+    outline: none;
+  }}
+  .search-input:focus {{ border-color: var(--blue); }}
+  .sep {{ width: 1px; height: 20px; background: var(--border); margin: 0 2px; }}
+  .chip {{
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    color: var(--text-dim);
+    padding: 4px 9px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.12s;
+  }}
+  .chip:hover {{ color: var(--text); border-color: #3a4661; }}
+  .chip.active {{ background: var(--blue-bg); border-color: var(--blue); color: var(--blue); }}
+  .chip.active-green {{ background: var(--green-bg); border-color: var(--green-bright); color: var(--green-bright); }}
 
-  .filter-bar {{ position:sticky; top:0; z-index:10; background:var(--surface); padding:7px 10px; border-bottom:1px solid var(--border); display:flex; gap:5px; align-items:center; flex-wrap:wrap; }}
-  .filter-bar input[type="text"] {{ width:110px; background:var(--bg); border:1px solid var(--border); color:var(--text); padding:4px 7px; border-radius:4px; font-family:inherit; font-size:11px; outline:none; }}
-  .filter-bar input[type="text"]:focus {{ border-color:var(--green); }}
-  .range-filter {{ display:flex; align-items:center; gap:2px; font-size:10px; color:var(--text-dim); }}
-  .range-filter input[type="number"] {{ width:52px; background:var(--bg); border:1px solid var(--border); color:var(--text); padding:4px 4px; border-radius:3px; font-family:inherit; font-size:11px; outline:none; -moz-appearance:textfield; }}
-  .range-filter input[type="number"]::-webkit-outer-spin-button,
-  .range-filter input[type="number"]::-webkit-inner-spin-button {{ -webkit-appearance:none; }}
-  .range-filter input:focus {{ border-color:var(--green); }}
-  .filter-btn {{ background:var(--surface2); border:1px solid var(--border); color:var(--text-dim); padding:4px 7px; border-radius:4px; cursor:pointer; font-family:inherit; font-size:10px; white-space:nowrap; }}
-  .filter-btn:hover {{ color:var(--text); border-color:var(--text-dim); }}
-  .filter-btn.active {{ color:var(--green); border-color:var(--green); }}
-  .filter-sep {{ width:1px; height:18px; background:var(--border); }}
+  .table-wrap {{ flex: 1; overflow-y: auto; }}
+  .table-wrap::-webkit-scrollbar {{ width: 6px; }}
+  .table-wrap::-webkit-scrollbar-thumb {{ background: var(--border); border-radius: 3px; }}
 
-  table {{ width:100%; border-collapse:collapse; }}
-  thead th {{ position:sticky; top:38px; background:var(--surface); padding:5px 5px; text-align:left; font-size:9px; font-weight:600; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.5px; border-bottom:1px solid var(--border); cursor:pointer; user-select:none; white-space:nowrap; }}
-  thead th:hover {{ color:var(--text); }}
-  thead th.sorted {{ color:var(--green); }}
-  tbody tr {{ border-bottom:1px solid var(--border); cursor:pointer; transition:background 0.15s; }}
-  tbody tr:hover {{ background:var(--surface2); }}
-  tbody tr.selected {{ background:var(--green-dim); }}
-  td {{ padding:5px 5px; white-space:nowrap; font-size:11px; }}
-  td.ticker-cell {{ font-weight:600; color:var(--text); font-size:12px; }}
-  td.num {{ text-align:right; font-variant-numeric:tabular-nums; }}
+  table {{ width: 100%; border-collapse: collapse; }}
+  thead th {{
+    position: sticky; top: 0; z-index: 5;
+    background: var(--surface);
+    padding: 8px 8px;
+    text-align: left;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+  }}
+  thead th.num {{ text-align: right; }}
+  thead th:hover {{ color: var(--text); }}
+  thead th.sorted {{ color: var(--green-bright); }}
 
-  .score-bar {{ display:inline-flex; align-items:center; gap:4px; }}
-  .score-bar .bar {{ width:30px; height:5px; background:var(--surface2); border-radius:3px; overflow:hidden; }}
-  .score-bar .bar .fill {{ height:100%; border-radius:3px; }}
-  .pill {{ padding:2px 5px; border-radius:3px; font-size:9px; font-weight:600; }}
-  .pill-green {{ background:var(--green-dim); color:var(--green); }}
-  .pill-red {{ background:var(--red-dim); color:var(--red); }}
-  .pill-amber {{ background:var(--amber-dim); color:var(--amber); }}
+  tbody tr {{
+    border-bottom: 1px solid rgba(35, 43, 61, 0.65);
+    cursor: pointer;
+    transition: background 0.1s;
+  }}
+  tbody tr:hover {{ background: var(--surface2); }}
+  tbody tr.selected {{ background: rgba(52, 211, 153, 0.09); }}
+  td {{ padding: 8px 8px; white-space: nowrap; font-size: 12px; vertical-align: middle; }}
+  td.num {{ text-align: right; }}
 
-  .chart-panel {{ display:flex; flex-direction:column; overflow:hidden; }}
-  .chart-header {{ padding:10px 20px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; background:var(--surface); }}
-  .chart-ticker {{ font-family:'Space Grotesk',sans-serif; font-size:22px; font-weight:700; }}
-  .chart-price {{ font-size:18px; margin-left:12px; color:var(--text-dim); }}
-  .chart-nav {{ display:flex; gap:8px; }}
-  .chart-nav button {{ background:var(--surface2); border:1px solid var(--border); color:var(--text); padding:6px 14px; border-radius:4px; cursor:pointer; font-family:inherit; font-size:12px; font-weight:500; }}
-  .chart-nav button:hover {{ border-color:var(--green); color:var(--green); }}
-  .chart-stats {{ display:flex; gap:12px; padding:7px 20px; border-bottom:1px solid var(--border); background:var(--surface); flex-wrap:wrap; }}
-  .stat-item {{ display:flex; flex-direction:column; gap:0; }}
-  .stat-label {{ font-size:8px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.5px; }}
-  .stat-value {{ font-size:13px; font-weight:600; }}
-  .chart-area {{ flex:1; position:relative; overflow:hidden; }}
-  canvas {{ display:block; width:100%; height:100%; }}
-  .chart-legend {{ padding:7px 20px; border-top:1px solid var(--border); display:flex; gap:16px; flex-wrap:wrap; font-size:10px; color:var(--text-dim); background:var(--surface); }}
-  .legend-item {{ display:flex; align-items:center; gap:4px; cursor:pointer; opacity:0.8; }}
-  .legend-item:hover {{ opacity:1; }}
-  .legend-item.disabled {{ opacity:0.3; }}
-  .legend-dot {{ width:8px; height:8px; border-radius:2px; }}
-  .empty-state {{ display:flex; align-items:center; justify-content:center; height:100%; color:var(--text-dim); font-size:14px; flex-direction:column; gap:8px; }}
-  .empty-state .arrow {{ font-size:24px; }}
-  .keyboard-hint {{ position:fixed; bottom:10px; right:14px; background:var(--surface); border:1px solid var(--border); border-radius:6px; padding:5px 10px; font-size:10px; color:var(--text-dim); display:flex; gap:12px; z-index:100; }}
-  .keyboard-hint kbd {{ background:var(--surface2); padding:1px 5px; border-radius:3px; border:1px solid var(--border); font-family:inherit; font-size:10px; }}
+  .tk-wrap {{ display: flex; align-items: center; gap: 7px; }}
+  .bucket-dot {{ width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }}
+  .dot-blue {{ background: var(--blue); }}
+  .dot-med {{ background: var(--purple); }}
+  .tk-sym {{ font-weight: 700; font-size: 13px; color: var(--text); }}
+  .tk-sub {{ font-size: 10px; color: var(--text-dim); max-width: 115px; overflow: hidden; text-overflow: ellipsis; }}
+
+  .score-cell {{ display: inline-flex; align-items: center; gap: 6px; }}
+  .score-num {{ font-weight: 700; width: 22px; text-align: right; }}
+  .score-track {{ width: 34px; height: 5px; background: var(--surface2); border-radius: 3px; overflow: hidden; }}
+  .score-fill {{ height: 100%; border-radius: 3px; }}
+
+  .badge {{
+    display: inline-block;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.3px;
+  }}
+  .b-green {{ background: var(--green-bg); color: var(--green-bright); }}
+  .b-amber {{ background: var(--amber-bg); color: var(--amber); }}
+  .b-red   {{ background: var(--red-bg); color: var(--red-bright); }}
+  .b-blue  {{ background: var(--blue-bg); color: var(--blue); }}
+  .b-purple {{ background: var(--purple-bg); color: var(--purple); }}
+  .b-dim   {{ background: var(--surface2); color: var(--text-dim); }}
+
+  .sub-val {{ display: block; font-size: 10px; color: var(--text-dim); margin-top: 1px; }}
+
+  /* Right Detail & Chart Panel */
+  .detail-panel {{
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--bg);
+  }}
+  .detail-top {{
+    padding: 14px 20px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }}
+  .detail-title {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
+  .detail-ticker {{ font-size: 22px; font-weight: 700; letter-spacing: -0.5px; }}
+  .detail-price {{ font-size: 18px; font-weight: 600; color: var(--text); }}
+  .detail-chg {{ font-size: 13px; font-weight: 600; }}
+  .detail-note {{
+    font-size: 11px; color: var(--amber); background: var(--amber-bg);
+    padding: 2px 8px; border-radius: 4px;
+  }}
+  .nav-btns {{ display: flex; gap: 6px; }}
+  .nav-btn {{
+    background: var(--surface2); border: 1px solid var(--border); color: var(--text);
+    padding: 5px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 500;
+  }}
+  .nav-btn:hover {{ border-color: var(--blue); color: var(--blue); }}
+
+  .ern-banner {{
+    padding: 7px 20px;
+    background: var(--red-bg);
+    border-bottom: 1px solid rgba(248, 113, 113, 0.35);
+    color: var(--red-bright);
+    font-size: 12px;
+    font-weight: 500;
+    display: none;
+  }}
+
+  /* Cards Strip */
+  .cards-strip {{
+    display: grid;
+    grid-template-columns: 1.35fr 1.25fr 1fr;
+    gap: 12px;
+    padding: 12px 20px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }}
+  .card {{
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }}
+  .card-title {{
+    font-size: 10px; text-transform: uppercase; letter-spacing: 0.6px;
+    color: var(--text-dim); margin-bottom: 7px; display: flex; justify-content: space-between;
+  }}
+  .put-main {{ font-size: 15px; font-weight: 700; color: var(--text); margin-bottom: 4px; }}
+  .put-grid {{ display: flex; gap: 14px; flex-wrap: wrap; font-size: 11px; color: var(--text-dim); }}
+  .put-grid strong {{ color: var(--text); font-weight: 600; }}
+
+  .breakdown-rows {{ display: flex; flex-direction: column; gap: 4px; }}
+  .bk-row {{ display: grid; grid-template-columns: 78px 1fr 34px; align-items: center; gap: 8px; font-size: 11px; }}
+  .bk-label {{ color: var(--text-dim); }}
+  .bk-track {{ height: 5px; background: var(--surface2); border-radius: 3px; overflow: hidden; }}
+  .bk-fill {{ height: 100%; border-radius: 3px; }}
+  .bk-val {{ text-align: right; color: var(--text); font-weight: 600; }}
+
+  .risk-header {{ display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }}
+  .risk-score-big {{ font-size: 16px; font-weight: 700; }}
+  .risk-reasons {{ list-style: none; display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--text-dim); }}
+  .risk-reasons li::before {{ content: "• "; color: var(--border); }}
+
+  /* Chart Controls + Container */
+  .chart-toolbar {{
+    padding: 8px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+  }}
+  .tf-group, .layer-group {{ display: flex; gap: 6px; align-items: center; }}
+  .tf-btn {{
+    background: transparent; border: 1px solid transparent; color: var(--text-dim);
+    padding: 3px 8px; border-radius: 5px; font-size: 11px; font-weight: 600; cursor: pointer;
+  }}
+  .tf-btn:hover {{ color: var(--text); }}
+  .tf-btn.active {{ background: var(--surface2); border-color: var(--border); color: var(--text); }}
+
+  .layer-pill {{
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 8px; border-radius: 5px; font-size: 11px;
+    background: var(--surface); border: 1px solid var(--border); color: var(--text);
+    cursor: pointer; user-select: none;
+  }}
+  .layer-pill.off {{ opacity: 0.35; }}
+  .swatch {{ width: 8px; height: 3px; border-radius: 2px; }}
+
+  .chart-wrap {{ flex: 1; position: relative; min-height: 260px; }}
+  #tvChart {{ width: 100%; height: 100%; }}
+  .ohlc-overlay {{
+    position: absolute; top: 10px; left: 16px; z-index: 10;
+    pointer-events: none; font-size: 11px; color: var(--text-dim);
+    background: rgba(11, 14, 20, 0.72); padding: 4px 8px; border-radius: 5px;
+    display: flex; gap: 10px;
+  }}
+  .ohlc-overlay strong {{ color: var(--text); }}
+
+  .empty-state {{
+    display: flex; align-items: center; justify-content: center;
+    height: 100%; color: var(--text-dim); font-size: 14px;
+  }}
+
+  @media (max-width: 1180px) {{
+    .layout {{ grid-template-columns: 500px 1fr; }}
+    .cards-strip {{ grid-template-columns: 1fr 1fr; }}
+  }}
 </style>
 </head>
 <body>
 
 <div class="header">
-  <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
-    <h1>PUT SELLING SCANNER</h1>
-    <div class="ndx-strip" id="ndxStrip"></div>
+  <div class="header-left">
+    <div class="brand">CSP <span>WHEEL</span> SCANNER</div>
+    <div class="strategy-tag">30–45 DTE &middot; Blue Chip 0.20–0.30&Delta; &middot; Med Risk 0.15–0.20&Delta;</div>
+    <div class="summary-pills">
+      <div class="sum-pill hot">Actionable Red: <strong>{n_actionable}</strong></div>
+      <div class="sum-pill">Blue Chip: <strong>{n_blue}</strong></div>
+      <div class="sum-pill">Med Risk: <strong>{n_med}</strong></div>
+    </div>
   </div>
-  <div class="meta">Generated {datetime.now().strftime("%Y-%m-%d %H:%M")} &middot; <span id="tickerCount"></span> tickers</div>
+  <div class="header-meta mono">{generated_at} &middot; {n_total} tickers</div>
 </div>
 
 <div class="layout">
+  <!-- LEFT: CLEAN TABLE -->
   <div class="table-panel">
     <div class="filter-bar">
-      <input type="text" id="searchInput" placeholder="Search...">
-      <div class="filter-sep"></div>
-      <div class="range-filter">
-        <span>$</span>
-        <input type="number" id="priceMin" placeholder="Min">
-        <span>&ndash;</span>
-        <input type="number" id="priceMax" placeholder="Max">
-      </div>
-      <div class="filter-sep"></div>
-      <div class="range-filter">
-        <span>IV</span>
-        <input type="number" id="ivMin" placeholder="Min">
-        <span>&ndash;</span>
-        <input type="number" id="ivMax" placeholder="Max">
-      </div>
-      <div class="filter-sep"></div>
-      <button class="filter-btn" id="topBtn" onclick="toggleFilter('top10')">Top 10</button>
-      <button class="filter-btn" id="cloudBtn" onclick="toggleFilter('cloud')">Above Cloud</button>
-      <button class="filter-btn" id="pullbackBtn" onclick="toggleFilter('pullback')" title="Down day within 1.5 prior ATR; above cloud and a rising 50-day average">Uptrend + Pullback</button>
-      <button class="filter-btn" id="hivBtn" onclick="toggleFilter('highiv')">High IV</button>
-      <button class="filter-btn" id="noErnBtn" onclick="toggleFilter('noern')" title="Hide tickers with earnings in &le;7 days">No Earnings Risk</button>
+      <input class="search-input" type="text" id="searchInput" placeholder="Search...">
+      <div class="sep"></div>
+      <button class="chip active" id="bAll" onclick="setBucket('all')">All</button>
+      <button class="chip" id="bBlue" onclick="setBucket('blue_chip')">Blue Chip</button>
+      <button class="chip" id="bMed" onclick="setBucket('medium_risk')">Med Risk</button>
+      <div class="sep"></div>
+      <button class="chip" id="fRed" onclick="toggleFilter('red')" title="Red day (close < prior close)">Red Day</button>
+      <button class="chip" id="fTrend" onclick="toggleFilter('upflat')" title="UP or FLAT trend">Up / Flat</button>
+      <button class="chip" id="fIv" onclick="toggleFilter('eleviv')" title="IV Rank >= 50 or IV/HV >= 1.10x">High IVR</button>
+      <button class="chip" id="fErn" onclick="toggleFilter('noern')" title="No earnings before option expiry">No Ern Risk</button>
     </div>
-    <table>
-      <thead><tr>
-        <th onclick="sortTable('ticker')">Ticker</th>
-        <th onclick="sortTable('score')" class="sorted">Score</th>
-        <th onclick="sortTable('price')">Price</th>
-        <th onclick="sortTable('dayChange')" title="Latest price bar versus prior close; see tooltip for bar date">Day %</th>
-        <th onclick="sortTable('entryPoints')" title="Entry timing contributes up to 10 points; hover for setup">Entry</th>
-        <th onclick="sortTable('iv')">IV%</th>
-        <th onclick="sortTable('optRoc')">ROC%</th>
-        <th onclick="sortTable('wkYieldMonth')" title="Closest ~1-week put, |&Delta;|&le;20, midpoint premium &divide; strike, annualized then per month">1wk %/mo</th>
-        <th onclick="sortTable('roc10')">f&prime;</th>
-        <th onclick="sortTable('accel')">f&Prime;</th>
-        <th onclick="sortTable('rsi')">RSI</th>
-        <th onclick="sortTable('cloud')">Cloud</th>
-        <th onclick="sortTable('earningsDte')" title="Days until next earnings">ERN</th>
-        <th onclick="sortTable('ndxRel')">vs NDX</th>
-      </tr></thead>
-      <tbody id="tableBody"></tbody>
-    </table>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th onclick="sortBy('ticker')">Ticker</th>
+            <th class="num sorted" onclick="sortBy('score')">Score</th>
+            <th onclick="sortBy('risk_bucket')">Bucket</th>
+            <th class="num" onclick="sortBy('day_change_pct')">Price / Day</th>
+            <th onclick="sortBy('trend_state')">Trend</th>
+            <th class="num" onclick="sortBy('iv_rank')" title="30-45d ATM IV and IV Rank (0-100)">IV / IVR</th>
+            <th class="num" onclick="sortBy('opt_yield_month')" title="Bucket target 30-45d put strike, delta & monthly ROC">Wheel Put</th>
+            <th class="num" onclick="sortBy('p30_roc_month')" title="Standardized 30-day 30-delta put monthly return on cash">30d &Delta;30</th>
+            <th class="num" onclick="sortBy('earnings_dte')">ERN</th>
+          </tr>
+        </thead>
+        <tbody id="tableBody"></tbody>
+      </table>
+    </div>
   </div>
 
-  <div class="chart-panel">
-    <div class="chart-header" id="chartHeader" style="display:none;">
-      <div style="display:flex;align-items:baseline;">
-        <span class="chart-ticker" id="chartTicker"></span>
-        <span class="chart-price" id="chartPrice"></span>
+  <!-- RIGHT: DETAIL & LIGHTWEIGHT CHART -->
+  <div class="detail-panel">
+    <div class="detail-top" id="detailTop" style="display:none;">
+      <div class="detail-title">
+        <span class="detail-ticker" id="dTicker"></span>
+        <span class="badge" id="dBucket"></span>
+        <span class="detail-price mono" id="dPrice"></span>
+        <span class="detail-chg mono" id="dChg"></span>
+        <span class="detail-note" id="dNote" style="display:none;"></span>
       </div>
-      <div class="chart-nav">
-        <button onclick="prevTicker()">&#9664; Prev</button>
-        <button onclick="nextTicker()">Next &#9654;</button>
+      <div class="nav-btns">
+        <button class="nav-btn" onclick="stepTicker(-1)">&larr; Prev</button>
+        <button class="nav-btn" onclick="stepTicker(1)">Next &rarr;</button>
       </div>
     </div>
-    <div class="chart-stats" id="chartStats" style="display:none;"></div>
-    <div class="chart-area" id="chartArea">
-      <div class="empty-state" id="emptyState">
-        <div class="arrow">&larr;</div>
-        <div>Select a ticker to view chart</div>
-        <div style="font-size:11px;">Arrow keys to navigate</div>
-      </div>
-      <canvas id="mainChart" style="display:none;"></canvas>
+
+    <div class="ern-banner" id="ernBanner"></div>
+
+    <div class="cards-strip" id="cardsStrip" style="display:none;">
+      <div class="card" id="putCard"></div>
+      <div class="card" id="scoreCard"></div>
+      <div class="card" id="riskCard"></div>
     </div>
-    <div class="chart-legend" id="chartLegend" style="display:none;">
-      <div class="legend-item" data-layer="ichimoku" onclick="toggleLayer('ichimoku')"><div class="legend-dot" style="background:var(--cyan);"></div>Ichimoku</div>
-      <div class="legend-item" data-layer="fib" onclick="toggleLayer('fib')"><div class="legend-dot" style="background:var(--amber);"></div>Fibs</div>
-      <div class="legend-item" data-layer="ma" onclick="toggleLayer('ma')"><div class="legend-dot" style="background:var(--purple);"></div>MAs</div>
-      <div class="legend-item" data-layer="volume" onclick="toggleLayer('volume')"><div class="legend-dot" style="background:var(--blue);opacity:0.5;"></div>Vol</div>
+
+    <div class="chart-toolbar" id="chartToolbar" style="display:none;">
+      <div class="tf-group">
+        <button class="tf-btn" data-tf="65" onclick="setRange(65)">3M</button>
+        <button class="tf-btn active" data-tf="130" onclick="setRange(130)">6M</button>
+        <button class="tf-btn" data-tf="260" onclick="setRange(260)">1Y</button>
+      </div>
+      <div class="layer-group">
+        <div class="layer-pill" data-l="ma20" onclick="toggleLayer('ma20')"><span class="swatch" style="background:#60a5fa;"></span>20 MA</div>
+        <div class="layer-pill" data-l="ma50" onclick="toggleLayer('ma50')"><span class="swatch" style="background:#f59e0b;"></span>50 MA</div>
+        <div class="layer-pill" data-l="ma200" onclick="toggleLayer('ma200')"><span class="swatch" style="background:#a78bfa;"></span>200 MA</div>
+        <div class="layer-pill" data-l="strike" onclick="toggleLayer('strike')"><span class="swatch" style="background:#34d399;"></span>Put Strike</div>
+      </div>
+    </div>
+
+    <div class="chart-wrap" id="chartWrap">
+      <div class="empty-state" id="emptyState">Select a ticker to inspect the setup</div>
+      <div class="ohlc-overlay mono" id="ohlcOverlay" style="display:none;"></div>
+      <div id="tvChart"></div>
     </div>
   </div>
-</div>
-
-<div class="keyboard-hint">
-  <span><kbd>&uarr;</kbd><kbd>&darr;</kbd> Navigate</span>
-  <span><kbd>Enter</kbd> Select</span>
 </div>
 
 <script>
 const tableData = {table_json};
 const chartData = {charts_json};
-const ndxSnap = {ndx_json};
 
-let sortCol='score', sortDir=-1, selectedTicker=null, selectedIdx=-1;
-let activeFilters=new Set(), filteredData=[...tableData];
-let layers={{ichimoku:true,fib:true,ma:true,volume:true}};
+let sortCol = 'score', sortDir = -1;
+let bucketFilter = 'all';
+let activeFilters = new Set();
+let filteredData = [...tableData];
+let selectedTicker = null;
+let selectedIdx = -1;
+let currentRangeBars = 130;
+let layers = {{ ma20: true, ma50: true, ma200: true, strike: true }};
 
-document.getElementById('tickerCount').textContent = tableData.length;
+let tvChart = null;
+let candleSeries = null, volSeries = null;
+let ma20Series = null, ma50Series = null, ma200Series = null;
+let strikeLine = null;
 
-// NDX derivatives header — 3 values: level, velocity, acceleration
-(function() {{
-  const el = document.getElementById('ndxStrip');
-  const c = v => v > 0 ? 'var(--green)' : v < 0 ? 'var(--red)' : 'var(--text)';
-  const s = v => v > 0 ? '+' : '';
-  el.innerHTML = `
-    <div class="ndx-chip"><span class="label">NDX</span><span class="val">${{ndxSnap.price.toFixed(0)}}</span></div>
-    <div class="ndx-chip"><span class="label">NDX\u2032 velocity</span><span class="val" style="color:${{c(ndxSnap.roc_10)}}">${{s(ndxSnap.roc_10)}}${{ndxSnap.roc_10.toFixed(2)}}%</span></div>
-    <div class="ndx-chip"><span class="label">NDX\u2033 accel</span><span class="val" style="color:${{c(ndxSnap.accel_10)}}">${{s(ndxSnap.accel_10)}}${{ndxSnap.accel_10.toFixed(2)}}pp</span></div>
-  `;
-}})();
-
-function getFilters() {{
-  return {{
-    search: document.getElementById('searchInput').value.toUpperCase(),
-    priceMin: parseFloat(document.getElementById('priceMin').value) || null,
-    priceMax: parseFloat(document.getElementById('priceMax').value) || null,
-    ivMin: parseFloat(document.getElementById('ivMin').value) || null,
-    ivMax: parseFloat(document.getElementById('ivMax').value) || null,
-  }};
-}}
-
-function applyFilters(data) {{
-  const f = getFilters();
-  if (f.search) data = data.filter(r => r.ticker.includes(f.search) || (r.sector||'').toUpperCase().includes(f.search));
-  if (f.priceMin !== null) data = data.filter(r => r.price >= f.priceMin);
-  if (f.priceMax !== null) data = data.filter(r => r.price <= f.priceMax);
-  if (f.ivMin !== null) data = data.filter(r => r.iv !== null && r.iv >= f.ivMin);
-  if (f.ivMax !== null) data = data.filter(r => r.iv !== null && r.iv <= f.ivMax);
-  if (activeFilters.has('cloud')) data = data.filter(r => r.cloud === 'ABOVE');
-  if (activeFilters.has('pullback')) data = data.filter(r => r.entryPoints > 0);
-  if (activeFilters.has('highiv')) data = data.filter(r => r.iv !== null && r.iv >= 40);
-  if (activeFilters.has('noern')) data = data.filter(r => r.earningsDte === null || r.earningsDte === undefined || r.earningsDte > 7);
-  data.sort((a,b) => {{ let av=a[sortCol]??-9999, bv=b[sortCol]??-9999; return (av>bv?1:av<bv?-1:0)*sortDir; }});
-  if (activeFilters.has('top10')) data = data.slice(0,10);
-  return data;
-}}
-
-function renderTable() {{
-  filteredData = applyFilters([...tableData]);
-  document.getElementById('tableBody').innerHTML = filteredData.map((r,i) => {{
-    const ernCol = r.earningsDte===null||r.earningsDte===undefined?'var(--text-dim)':r.earningsDte<=7?'var(--red)':r.earningsDte<=14?'var(--amber)':'var(--green)';
-    const ernTxt = r.earningsDte===null||r.earningsDte===undefined?'—':(r.earningsDte<=7?'⚠':'')+r.earningsDte+'d';
-    const ernTitle = r.earningsDate?'Next earnings: '+r.earningsDate:'No earnings date available';
-    return `
-    <tr class="${{r.ticker===selectedTicker?'selected':''}}" onclick="selectTicker('${{r.ticker}}',${{i}})" id="row-${{r.ticker}}">
-      <td class="ticker-cell">${{r.ticker}}${{r.sector?'<br><span style=\"font-size:8px;color:var(--text-dim);font-weight:400\">'+r.sector+'</span>':''}}</td>
-      <td class="num"><div class="score-bar"><span>${{r.score}}</span><div class="bar"><div class="fill" style="width:${{r.score}}%;background:${{r.score>=70?'var(--green)':r.score>=50?'var(--amber)':'var(--red)'}}"></div></div></div></td>
-      <td class="num">${{r.price.toFixed(2)}}</td>
-      <td class="num" title="Price bar: ${{r.priceAsOf||'unknown'}}" style="color:${{r.dayChange===null?'var(--text-dim)':r.dayChange<0?'var(--red)':'var(--green)'}}">${{r.dayChange===null?'—':(r.dayChange>0?'+':'')+r.dayChange.toFixed(2)+'%'}}</td>
-      <td class="num" title="${{r.entrySetup}}${{r.dayMoveAtr===null?'':'; '+r.dayMoveAtr.toFixed(2)+' prior ATR'}}" style="color:${{r.entryPoints>0?'var(--green)':'var(--text-dim)'}}">+${{r.entryPoints}}</td>
-      <td class="num" style="color:${{r.iv===null?'var(--text-dim)':r.iv>=50?'var(--green)':r.iv>=30?'var(--amber)':'var(--text)'}}">${{r.iv!==null?r.iv.toFixed(0)+'%':'—'}}</td>
-      <td class="num" style="color:${{r.optRoc===null?'var(--text-dim)':r.optRoc>=1.5?'var(--green)':r.optRoc>=0.8?'var(--amber)':'var(--text)'}}" title="${{r.optStrike?'$'+r.optStrike+' put @ $'+r.optBid+' ('+r.optDte+'d, \u0394'+r.optDelta+')':''}}">${{r.optRoc!==null?r.optRoc.toFixed(1)+'%':'—'}}</td>
-      <td class="num" style="color:${{r.wkYieldMonth===null||r.wkYieldMonth===undefined?'var(--text-dim)':r.wkYieldMonth>=3?'var(--green)':r.wkYieldMonth>=1.5?'var(--amber)':'var(--text)'}}" title="${{r.wkStrike?'~1wk: $'+r.wkStrike+' put @ $'+r.wkMid+' mid ('+r.wkDte+'d, \u0394'+r.wkDelta+') \u2192 '+(r.wkYieldPct!==null?r.wkYieldPct.toFixed(2)+'% for the week, '+r.wkYieldAnnual.toFixed(0)+'%/yr':''):''}}">${{r.wkYieldMonth!==null&&r.wkYieldMonth!==undefined?r.wkYieldMonth.toFixed(1)+'%':'\u2014'}}</td>
-      <td class="num" style="color:${{r.roc10>0?'var(--green)':'var(--red)'}}">${{r.roc10>0?'+':''}}\u200B${{r.roc10.toFixed(1)}}%</td>
-      <td class="num" style="color:${{r.accel>0?'var(--green)':'var(--red)'}}">${{r.accel>0?'+':''}}\u200B${{r.accel.toFixed(1)}}</td>
-      <td class="num" style="color:${{r.rsi<30?'var(--green)':r.rsi>70?'var(--red)':'var(--text)'}}">${{r.rsi.toFixed(0)}}</td>
-      <td><span class="pill ${{r.cloud==='ABOVE'?'pill-green':r.cloud==='IN'?'pill-amber':'pill-red'}}">${{r.cloud}}</span></td>
-      <td class="num" style="color:${{ernCol}}" title="${{ernTitle}}">${{ernTxt}}</td>
-      <td class="num" style="color:${{r.ndxRel>0?'var(--green)':'var(--red)'}}">${{r.ndxRel>0?'+':''}}\u200B${{r.ndxRel.toFixed(1)}}</td>
-    </tr>
-  `;}}).join('');
-}}
-
-function sortTable(col) {{
-  if (sortCol===col) sortDir*=-1; else {{ sortCol=col; sortDir=col==='ticker'||col==='cloud'?1:-1; }}
-  document.querySelectorAll('th').forEach(t=>t.classList.remove('sorted'));
-  event.target.classList.add('sorted');
+function setBucket(b) {{
+  bucketFilter = b;
+  document.getElementById('bAll').classList.toggle('active', b === 'all');
+  document.getElementById('bBlue').classList.toggle('active', b === 'blue_chip');
+  document.getElementById('bMed').classList.toggle('active', b === 'medium_risk');
   renderTable();
 }}
 
 function toggleFilter(name) {{
-  activeFilters.has(name)?activeFilters.delete(name):activeFilters.add(name);
-  document.getElementById('topBtn').classList.toggle('active',activeFilters.has('top10'));
-  document.getElementById('cloudBtn').classList.toggle('active',activeFilters.has('cloud'));
-  document.getElementById('pullbackBtn').classList.toggle('active',activeFilters.has('pullback'));
-  document.getElementById('hivBtn').classList.toggle('active',activeFilters.has('highiv'));
-  document.getElementById('noErnBtn').classList.toggle('active',activeFilters.has('noern'));
+  activeFilters.has(name) ? activeFilters.delete(name) : activeFilters.add(name);
+  document.getElementById('fRed').classList.toggle('active-green', activeFilters.has('red'));
+  document.getElementById('fTrend').classList.toggle('active-green', activeFilters.has('upflat'));
+  document.getElementById('fIv').classList.toggle('active-green', activeFilters.has('eleviv'));
+  document.getElementById('fErn').classList.toggle('active-green', activeFilters.has('noern'));
   renderTable();
 }}
 
-['searchInput','priceMin','priceMax','ivMin','ivMax'].forEach(id=>document.getElementById(id).addEventListener('input',renderTable));
+function sortBy(col) {{
+  if (sortCol === col) sortDir *= -1;
+  else {{ sortCol = col; sortDir = (col === 'ticker' || col === 'risk_bucket') ? 1 : -1; }}
+  document.querySelectorAll('thead th').forEach(th => th.classList.remove('sorted'));
+  if (event && event.target) event.target.classList.add('sorted');
+  renderTable();
+}}
 
-function selectTicker(t,i){{ selectedTicker=t; selectedIdx=i; renderTable(); drawChart(t); }}
-function prevTicker(){{ if(!filteredData.length)return; selectedIdx=(selectedIdx-1+filteredData.length)%filteredData.length; selectTicker(filteredData[selectedIdx].ticker,selectedIdx); document.getElementById('row-'+filteredData[selectedIdx].ticker)?.scrollIntoView({{block:'nearest'}}); }}
-function nextTicker(){{ if(!filteredData.length)return; selectedIdx=(selectedIdx+1)%filteredData.length; selectTicker(filteredData[selectedIdx].ticker,selectedIdx); document.getElementById('row-'+filteredData[selectedIdx].ticker)?.scrollIntoView({{block:'nearest'}}); }}
-function toggleLayer(l){{ layers[l]=!layers[l]; document.querySelector(`[data-layer="${{l}}"]`).classList.toggle('disabled',!layers[l]); if(selectedTicker)drawChart(selectedTicker); }}
+function getFiltered() {{
+  const q = document.getElementById('searchInput').value.trim().toUpperCase();
+  let data = [...tableData];
+  if (q) data = data.filter(r => r.ticker.includes(q) || (r.sector || '').toUpperCase().includes(q));
+  if (bucketFilter !== 'all') data = data.filter(r => r.risk_bucket === bucketFilter);
+  if (activeFilters.has('red')) data = data.filter(r => r.is_red_day);
+  if (activeFilters.has('upflat')) data = data.filter(r => r.trend_state === 'UP' || r.trend_state === 'FLAT');
+  if (activeFilters.has('eleviv')) data = data.filter(r => (r.iv_rank !== null && r.iv_rank >= 50) || (r.iv_hv_ratio !== null && r.iv_hv_ratio >= 1.10));
+  if (activeFilters.has('noern')) data = data.filter(r => !r.earnings_before_exp);
 
-function drawChart(ticker) {{
-  const d=chartData[ticker]; if(!d) return;
-  const info=tableData.find(r=>r.ticker===ticker);
-  document.getElementById('chartHeader').style.display='flex';
-  document.getElementById('chartStats').style.display='flex';
-  document.getElementById('chartLegend').style.display='flex';
-  document.getElementById('emptyState').style.display='none';
-  const canvas=document.getElementById('mainChart'); canvas.style.display='block';
-  document.getElementById('chartTicker').textContent=ticker;
-  document.getElementById('chartTicker').style.color=info.score>=70?'var(--green)':info.score>=50?'var(--amber)':'var(--red)';
-  document.getElementById('chartPrice').textContent='$'+d.close[d.close.length-1].toFixed(2);
+  const trendRank = {{ UP: 3, FLAT: 2, DOWN: 1 }};
+  data.sort((a, b) => {{
+    let av = sortCol === 'trend_state' ? (trendRank[a.trend_state] || 0) : a[sortCol];
+    let bv = sortCol === 'trend_state' ? (trendRank[b.trend_state] || 0) : b[sortCol];
+    if (av === null || av === undefined) av = sortDir > 0 ? 999999 : -999999;
+    if (bv === null || bv === undefined) bv = sortDir > 0 ? 999999 : -999999;
+    return (av > bv ? 1 : av < bv ? -1 : 0) * sortDir;
+  }});
+  return data;
+}}
 
-  const ivS=info.iv!==null?info.iv.toFixed(0)+'%':'n/a';
-  const ivC=info.iv===null?'var(--text-dim)':info.iv>=50?'var(--green)':info.iv>=30?'var(--amber)':'var(--text)';
-  const rocS=info.optRoc!==null?info.optRoc.toFixed(1)+'%':'—';
-  const rocC=info.optRoc===null?'var(--text-dim)':info.optRoc>=1.5?'var(--green)':info.optRoc>=0.8?'var(--amber)':'var(--text)';
-  const putStr=info.optStrike?'$'+info.optStrike+' put @ $'+info.optBid+' ('+info.optDte+'d, \u0394'+info.optDelta+')':'—';
-  const annS=info.optRocAnnual!==null?info.optRocAnnual.toFixed(0)+'%':'—';
-  const wkHas=info.wkYieldMonth!==null&&info.wkYieldMonth!==undefined;
-  const wkMoS=wkHas?info.wkYieldMonth.toFixed(1)+'%':'—';
-  const wkMoC=!wkHas?'var(--text-dim)':info.wkYieldMonth>=3?'var(--green)':info.wkYieldMonth>=1.5?'var(--amber)':'var(--text)';
-  const wkPutStr=info.wkStrike?'$'+info.wkStrike+' put @ $'+info.wkMid+' mid ('+info.wkDte+'d, Δ'+info.wkDelta+')':'—';
-  const ernC=info.earningsDte===null||info.earningsDte===undefined?'var(--text-dim)':info.earningsDte<=7?'var(--red)':info.earningsDte<=14?'var(--amber)':'var(--green)';
-  const ernS=info.earningsDte===null||info.earningsDte===undefined?'—':(info.earningsDte<=7?'\u26a0 ':'')+info.earningsDte+'d';
-  const ernTitle=info.earningsDate?'Next earnings: '+info.earningsDate:'no earnings date';
-  const ernWarnBlock=(info.earningsDte!==null&&info.earningsDte!==undefined&&info.earningsDte<=7)
-    ? `<div style="padding:6px 20px;background:var(--red-dim);border-bottom:1px solid var(--red);color:var(--red);font-size:11px;font-weight:600;">\u26a0  EARNINGS IN ${{info.earningsDte}}d (${{info.earningsDate}}) — binary gap-down risk. Consider waiting until post-print for put selling.</div>`
-    : '';
-  document.getElementById('chartStats').innerHTML = ernWarnBlock + `
-    <div style="display:flex;gap:12px;padding:7px 20px;flex-wrap:wrap;">
-    <div class="stat-item"><span class="stat-label">Price bar</span><span class="stat-value">${{info.priceAsOf||'unknown'}}</span></div>
-    <div class="stat-item"><span class="stat-label">Entry timing</span><span class="stat-value" title="90% of setup score + entry points; heuristic, not backtested">${{info.entrySetup}} (+${{info.entryPoints}}/10)</span></div>
-    <div class="stat-item"><span class="stat-label">Score</span><span class="stat-value" style="color:${{info.score>=70?'var(--green)':info.score>=50?'var(--amber)':'var(--red)'}}">${{info.score}}</span></div>
-    <div class="stat-item"><span class="stat-label">IV</span><span class="stat-value" style="color:${{ivC}}">${{ivS}}</span></div>
-    <div class="stat-item"><span class="stat-label">~\u039417 Put</span><span class="stat-value" style="font-size:11px;color:var(--cyan)">${{putStr}}</span></div>
-    <div class="stat-item"><span class="stat-label">ROC (cash)</span><span class="stat-value" style="color:${{rocC}}">${{rocS}}</span></div>
-    <div class="stat-item"><span class="stat-label">Ann. ROC</span><span class="stat-value" style="color:${{rocC}}">${{annS}}</span></div>
-    <div class="stat-item"><span class="stat-label">~1wk \u039420 Put</span><span class="stat-value" style="font-size:11px;color:var(--cyan)">${{wkPutStr}}</span></div>
-    <div class="stat-item"><span class="stat-label">1wk Yield/mo</span><span class="stat-value" style="color:${{wkMoC}}" title="midpoint premium \u00f7 strike, annualized \u00f7 12">${{wkMoS}}</span></div>
-    <div class="stat-item"><span class="stat-label">f\u2032</span><span class="stat-value" style="color:${{info.roc10>0?'var(--green)':'var(--red)'}}">${{info.roc10>0?'+':''}}${{info.roc10.toFixed(1)}}%</span></div>
-    <div class="stat-item"><span class="stat-label">f\u2033</span><span class="stat-value" style="color:${{info.accel>0?'var(--green)':'var(--red)'}}">${{info.accel>0?'+':''}}${{info.accel.toFixed(2)}}pp</span></div>
-    <div class="stat-item"><span class="stat-label">RSI</span><span class="stat-value" style="color:${{info.rsi<30?'var(--green)':info.rsi>70?'var(--red)':'var(--text)'}}">${{info.rsi.toFixed(0)}}</span></div>
-    <div class="stat-item"><span class="stat-label">Cloud</span><span class="stat-value"><span class="pill ${{info.cloud==='ABOVE'?'pill-green':info.cloud==='IN'?'pill-amber':'pill-red'}}">${{info.cloud}}</span></span></div>
-    <div class="stat-item"><span class="stat-label">Earnings</span><span class="stat-value" style="color:${{ernC}}" title="${{ernTitle}}">${{ernS}}</span></div>
+function scoreColor(s) {{
+  return s >= 75 ? 'var(--green-bright)' : s >= 55 ? 'var(--amber)' : 'var(--red-bright)';
+}}
+
+function renderTable() {{
+  filteredData = getFiltered();
+  const tbody = document.getElementById('tableBody');
+  tbody.innerHTML = filteredData.map((r, i) => {{
+    const sc = scoreColor(r.score);
+    const bCls = r.risk_bucket === 'blue_chip' ? 'b-blue' : 'b-purple';
+    const bTxt = r.risk_bucket === 'blue_chip' ? 'Blue Chip' : 'Med Risk';
+    const tCls = r.trend_state === 'UP' ? 'b-green' : r.trend_state === 'FLAT' ? 'b-blue' : 'b-red';
+    const chgColor = r.day_change_pct === null ? 'var(--text-dim)' : r.day_change_pct < 0 ? 'var(--red-bright)' : 'var(--green-bright)';
+    const chgTxt = r.day_change_pct === null ? '—' : (r.day_change_pct > 0 ? '+' : '') + r.day_change_pct.toFixed(2) + '%';
+
+    const ivTxt = r.iv !== null ? r.iv.toFixed(0) + '%' : '—';
+    const ivrColor = r.iv_rank === null ? 'var(--text-dim)' : r.iv_rank >= 60 ? 'var(--green-bright)' : r.iv_rank >= 35 ? 'var(--amber)' : 'var(--text-dim)';
+    const ivrTxt = r.iv_rank !== null ? 'IVR ' + r.iv_rank : (r.iv_hv_ratio !== null ? r.iv_hv_ratio.toFixed(2) + 'x HV' : '—');
+    const ivrTitle = `IV/HV: ${{r.iv_hv_ratio !== null ? r.iv_hv_ratio.toFixed(2) + 'x' : 'n/a'}} · ${{r.iv_rank_src || ''}}`;
+
+    const putMain = r.opt_strike ? '$' + r.opt_strike + ' <span style="color:var(--text-dim);font-weight:400">&Delta;' + Math.abs(r.opt_delta).toFixed(2) + '</span>' : '—';
+    const putSub = r.opt_yield_month !== null ? r.opt_yield_month.toFixed(1) + '%/mo · ' + r.opt_dte + 'd' : 'no chain';
+
+    const p30Col = r.p30_roc_month === null ? 'var(--text-dim)' : r.p30_roc_month >= 3.0 ? 'var(--green-bright)' : r.p30_roc_month >= 1.5 ? 'var(--amber)' : 'var(--text)';
+    const p30Main = r.p30_roc_month !== null ? r.p30_roc_month.toFixed(1) + '%/mo' : '—';
+    const p30Sub = r.p30_strike ? '$' + r.p30_strike + ' · ' + r.p30_dte + 'd' : '';
+    const p30Title = r.p30_strike ? `30d Δ30 benchmark: $${{r.p30_strike}} put @ $${{r.p30_mid}} (Δ${{r.p30_delta}}, ${{r.p30_dte}}d) → ${{r.p30_roc_pct}}% cycle` : '';
+
+    let ernHtml = '<span style="color:var(--text-dim)">—</span>';
+    if (r.earnings_dte !== null && r.earnings_dte !== undefined) {{
+      const eCol = r.earnings_dte <= 7 ? 'var(--red-bright)' : r.earnings_before_exp ? 'var(--amber)' : 'var(--text-dim)';
+      const warn = r.earnings_before_exp ? '⚠ ' : '';
+      ernHtml = `<span style="color:${{eCol}}" title="Next earnings: ${{r.earnings_date || ''}}">${{warn}}${{r.earnings_dte}}d</span>`;
+    }}
+
+    return `
+      <tr class="${{r.ticker === selectedTicker ? 'selected' : ''}}" id="row-${{r.ticker}}" onclick="selectTicker('${{r.ticker}}', ${{i}})">
+        <td>
+          <div>
+            <div class="tk-sym">${{r.ticker}}</div>
+            <div class="tk-sub">${{r.sector || r.bucket_label}}</div>
+          </div>
+        </td>
+        <td class="num mono">
+          <div class="score-cell">
+            <span class="score-num" style="color:${{sc}}">${{r.score}}</span>
+            <div class="score-track"><div class="score-fill" style="width:${{r.score}}%;background:${{sc}}"></div></div>
+          </div>
+        </td>
+        <td><span class="badge ${{bCls}}">${{bTxt}}</span></td>
+        <td class="num mono">
+          <div>$${{r.price.toFixed(2)}}</div>
+          <span class="sub-val" style="color:${{chgColor}}">${{chgTxt}}</span>
+        </td>
+        <td>
+          <span class="badge ${{tCls}}">${{r.trend_state}}</span>
+          <span class="sub-val">${{r.entry_setup}}</span>
+        </td>
+        <td class="num mono" title="${{ivrTitle}}">
+          <div>${{ivTxt}}</div>
+          <span class="sub-val" style="color:${{ivrColor}}">${{ivrTxt}}</span>
+        </td>
+        <td class="num mono">
+          <div>${{putMain}}</div>
+          <span class="sub-val">${{putSub}}</span>
+        </td>
+        <td class="num mono" title="${{p30Title}}">
+          <div style="color:${{p30Col}};font-weight:600;">${{p30Main}}</div>
+          <span class="sub-val">${{p30Sub}}</span>
+        </td>
+        <td class="num mono">${{ernHtml}}</td>
+      </tr>
+    `;
+  }}).join('');
+}}
+
+function selectTicker(ticker, idx) {{
+  selectedTicker = ticker;
+  selectedIdx = idx;
+  renderTable();
+  renderDetail(ticker);
+}}
+
+function stepTicker(delta) {{
+  if (!filteredData.length) return;
+  const cur = filteredData.findIndex(r => r.ticker === selectedTicker);
+  const next = cur < 0 ? 0 : (cur + delta + filteredData.length) % filteredData.length;
+  selectTicker(filteredData[next].ticker, next);
+  document.getElementById('row-' + filteredData[next].ticker)?.scrollIntoView({{ block: 'nearest' }});
+}}
+
+function initChart() {{
+  if (tvChart || typeof LightweightCharts === 'undefined') return;
+  const el = document.getElementById('tvChart');
+  tvChart = LightweightCharts.createChart(el, {{
+    layout: {{ background: {{ color: '#0b0e14' }}, textColor: '#7f8ca3', fontFamily: 'JetBrains Mono, monospace', fontSize: 11 }},
+    grid: {{ vertLines: {{ color: '#151b26' }}, horzLines: {{ color: '#151b26' }} }},
+    crosshair: {{ mode: LightweightCharts.CrosshairMode.Normal }},
+    rightPriceScale: {{ borderColor: '#232b3d' }},
+    timeScale: {{ borderColor: '#232b3d', timeVisible: false }},
+  }});
+
+  volSeries = tvChart.addHistogramSeries({{
+    priceFormat: {{ type: 'volume' }},
+    priceScaleId: '',
+  }});
+  volSeries.priceScale().applyOptions({{ scaleMargins: {{ top: 0.82, bottom: 0 }} }});
+
+  candleSeries = tvChart.addCandlestickSeries({{
+    upColor: '#26a69a', downColor: '#ef5350',
+    borderUpColor: '#26a69a', borderDownColor: '#ef5350',
+    wickUpColor: '#26a69a', wickDownColor: '#ef5350',
+  }});
+
+  ma20Series = tvChart.addLineSeries({{ color: '#60a5fa', lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false }});
+  ma50Series = tvChart.addLineSeries({{ color: '#f59e0b', lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false }});
+  ma200Series = tvChart.addLineSeries({{ color: '#a78bfa', lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false }});
+
+  tvChart.subscribeCrosshairMove(param => {{
+    const ov = document.getElementById('ohlcOverlay');
+    if (!param || !param.time || !param.seriesData) return;
+    const bar = param.seriesData.get(candleSeries);
+    if (!bar) return;
+    const cls = bar.close >= bar.open ? 'var(--green-bright)' : 'var(--red-bright)';
+    ov.innerHTML = `
+      <span>${{param.time}}</span>
+      <span>O <strong>${{bar.open.toFixed(2)}}</strong></span>
+      <span>H <strong>${{bar.high.toFixed(2)}}</strong></span>
+      <span>L <strong>${{bar.low.toFixed(2)}}</strong></span>
+      <span>C <strong style="color:${{cls}}">${{bar.close.toFixed(2)}}</strong></span>
+    `;
+  }});
+
+  new ResizeObserver(() => {{
+    if (tvChart) tvChart.applyOptions({{ width: el.clientWidth, height: el.clientHeight }});
+  }}).observe(el);
+}}
+
+function renderDetail(ticker) {{
+  const r = tableData.find(x => x.ticker === ticker);
+  const cd = chartData[ticker];
+  if (!r || !cd) return;
+
+  document.getElementById('emptyState').style.display = 'none';
+  document.getElementById('detailTop').style.display = 'flex';
+  document.getElementById('cardsStrip').style.display = 'grid';
+  document.getElementById('chartToolbar').style.display = 'flex';
+  document.getElementById('ohlcOverlay').style.display = 'flex';
+
+  document.getElementById('dTicker').textContent = r.ticker;
+  const bEl = document.getElementById('dBucket');
+  bEl.textContent = r.bucket_label + ' · ' + (r.sector || '');
+  bEl.className = 'badge ' + (r.risk_bucket === 'blue_chip' ? 'b-blue' : 'b-purple');
+
+  document.getElementById('dPrice').textContent = '$' + r.price.toFixed(2);
+  const chgEl = document.getElementById('dChg');
+  if (r.day_change_pct !== null) {{
+    chgEl.textContent = (r.day_change_pct > 0 ? '+' : '') + r.day_change_pct.toFixed(2) + '% (' + (r.day_move_atr !== null ? r.day_move_atr.toFixed(2) + ' ATR' : '') + ')';
+    chgEl.style.color = r.day_change_pct < 0 ? 'var(--red-bright)' : 'var(--green-bright)';
+  }} else {{
+    chgEl.textContent = '';
+  }}
+
+  const noteEl = document.getElementById('dNote');
+  if (r.notes) {{ noteEl.textContent = r.notes; noteEl.style.display = 'inline-block'; }}
+  else {{ noteEl.style.display = 'none'; }}
+
+  const ernBanner = document.getElementById('ernBanner');
+  if (r.earnings_before_exp) {{
+    ernBanner.style.display = 'block';
+    ernBanner.textContent = `⚠ Earnings in ${{r.earnings_dte}}d (${{r.earnings_date}}) — falls before the ${{r.opt_expiry}} put expiration. Consider waiting or sizing down.`;
+  }} else {{
+    ernBanner.style.display = 'none';
+  }}
+
+  // Card 1: Target 30-45d Wheel Put + 30d Δ30 Benchmark
+  const p30Line = r.p30_strike ? `
+    <div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border);font-size:11px;color:var(--text-dim);" class="mono">
+      30d &Delta;30 Bench: <strong style="color:var(--green-bright);">${{r.p30_roc_month !== null ? r.p30_roc_month.toFixed(2) + '%/mo' : '—'}}</strong>
+      &nbsp;($${{r.p30_strike}} @ $${{r.p30_mid !== null ? r.p30_mid.toFixed(2) : '—'}}, &Delta;${{r.p30_delta}}, ${{r.p30_dte}}d)
+    </div>
+  ` : '';
+  const putHtml = r.opt_strike ? `
+    <div class="card-title"><span>Wheel Put (${{r.dte_band}}d · &Delta;${{r.delta_band}})</span><span class="mono">${{r.opt_expiry}}</span></div>
+    <div class="put-main mono">$${{r.opt_strike}} Put @ $${{r.opt_mid !== null ? r.opt_mid.toFixed(2) : '—'}} <span style="font-size:12px;color:var(--green-bright);font-weight:600;">${{r.opt_yield_month !== null ? r.opt_yield_month.toFixed(2) + '%/mo' : ''}}</span> <span style="font-size:11px;color:var(--text-dim);font-weight:400;">(${{r.opt_yield_annual !== null ? r.opt_yield_annual.toFixed(0) + '%/yr' : ''}})</span></div>
+    <div class="put-grid mono">
+      <span>&Delta; <strong>${{r.opt_delta}}</strong></span>
+      <span>DTE <strong>${{r.opt_dte}}d</strong></span>
+      <span>OTM <strong>${{r.opt_otm_pct}}%</strong></span>
+      <span>IV <strong>${{r.iv !== null ? r.iv.toFixed(0) + '%' : '—'}}</strong></span>
+      <span title="${{r.iv_rank_src || ''}}">IVR <strong>${{r.iv_rank !== null ? r.iv_rank : '—'}}</strong> (${{r.iv_hv_ratio !== null ? r.iv_hv_ratio.toFixed(2) + 'x HV' : 'n/a'}})</span>
+    </div>
+    ${{p30Line}}
+  ` : `
+    <div class="card-title"><span>Wheel Put (${{r.dte_band}}d · &Delta;${{r.delta_band}})</span></div>
+    <div class="put-main" style="color:var(--text-dim);">No option chain available</div>
+    <div class="put-grid mono"><span>HV20 <strong>${{r.hv_20 !== null ? r.hv_20 + '%' : '—'}}</strong></span><span>HV60 <strong>${{r.hv_60 !== null ? r.hv_60 + '%' : '—'}}</strong></span></div>
+  `;
+  document.getElementById('putCard').innerHTML = putHtml;
+
+  // Card 2: Transparent 4-Pillar Score Breakdown
+  const bk = r.score_breakdown || {{ trend: 0, entry: 0, iv: 0, yield: 0, earnings: 0 }};
+  const barRow = (label, val, max, color) => `
+    <div class="bk-row">
+      <span class="bk-label">${{label}}</span>
+      <div class="bk-track"><div class="bk-fill" style="width:${{Math.max(0, Math.min(100, (val / max) * 100))}}%;background:${{color}}"></div></div>
+      <span class="bk-val mono">${{val}}/${{max}}</span>
+    </div>
+  `;
+  document.getElementById('scoreCard').innerHTML = `
+    <div class="card-title"><span>Score Breakdown</span><span class="mono" style="color:${{scoreColor(r.score)}};font-weight:700;">${{r.score}} / 100</span></div>
+    <div class="breakdown-rows">
+      ${{barRow('Trend (' + r.trend_state + ')', bk.trend, 25, '#60a5fa')}}
+      ${{barRow('Red Entry', bk.entry, 30, '#34d399')}}
+      ${{barRow('IV / IVR', bk.iv, 25, '#f59e0b')}}
+      ${{barRow('Put Yield', bk.yield, 20, '#a78bfa')}}
+      ${{bk.earnings < 0 ? `<div class="bk-row"><span class="bk-label" style="color:var(--red-bright);">Earnings Pen</span><div></div><span class="bk-val mono" style="color:var(--red-bright);">${{bk.earnings}}</span></div>` : ''}}
     </div>
   `;
 
-  const rect=canvas.parentElement.getBoundingClientRect();
-  const dpr=window.devicePixelRatio||1;
-  canvas.width=rect.width*dpr; canvas.height=rect.height*dpr;
-  canvas.style.width=rect.width+'px'; canvas.style.height=rect.height+'px';
-  const ctx=canvas.getContext('2d'); ctx.scale(dpr,dpr);
-  const W=rect.width, H=rect.height;
-  ctx.clearRect(0,0,W,H);
-  const ml=60,mr=20,mt=20,mb=30,cw=W-ml-mr,ch=H-mt-mb,n=d.close.length;
-  let ap=[...d.high,...d.low];
-  if(layers.fib) Object.values(d.fib_levels).forEach(v=>ap.push(v));
-  if(layers.ichimoku){{ d.senkou_a.forEach(v=>{{if(v!==null)ap.push(v);}}); d.senkou_b.forEach(v=>{{if(v!==null)ap.push(v);}}); }}
-  ap=ap.filter(v=>v!==null&&!isNaN(v));
-  let pMin=Math.min(...ap)*0.98, pMax=Math.max(...ap)*1.02;
-  const xS=i=>ml+(i/(n-1))*cw, yS=v=>mt+ch-((v-pMin)/(pMax-pMin))*ch;
+  // Card 3: Bucket & Volatility Profile
+  const bCls = r.risk_bucket === 'blue_chip' ? 'b-blue' : 'b-purple';
+  const allocTxt = r.target_allocation_pct ? r.target_allocation_pct + '% bag' : '';
+  document.getElementById('riskCard').innerHTML = `
+    <div class="card-title"><span>Bucket &amp; Vol</span><span class="badge ${{bCls}}">${{r.bucket_label}}</span></div>
+    <div class="put-grid mono" style="margin-bottom:6px;">
+      <span>Alloc <strong>${{allocTxt || '—'}}</strong></span>
+      <span>Target <strong>&Delta;${{r.delta_band}}</strong></span>
+    </div>
+    <div class="put-grid mono">
+      <span>HV20 <strong>${{r.hv_20 !== null ? r.hv_20 + '%' : '—'}}</strong></span>
+      <span>HV60 <strong>${{r.hv_60 !== null ? r.hv_60 + '%' : '—'}}</strong></span>
+      <span>${{r.dist_50ma_pct !== null ? `vs 50MA <strong>${{r.dist_50ma_pct > 0 ? '+' : ''}}${{r.dist_50ma_pct}}%</strong>` : `vs 20MA <strong>${{r.dist_20ma_pct > 0 ? '+' : ''}}${{r.dist_20ma_pct}}%</strong> (IPO)`}}</span>
+      <span>RSI <strong>${{r.rsi}}</strong></span>
+    </div>
+  `;
 
-  ctx.strokeStyle='#1a1a26'; ctx.lineWidth=1;
-  for(let i=0;i<=5;i++){{ const y=mt+(ch/5)*i; ctx.beginPath();ctx.moveTo(ml,y);ctx.lineTo(W-mr,y);ctx.stroke(); ctx.fillStyle='#4a4a5e';ctx.font='10px JetBrains Mono';ctx.textAlign='right';ctx.fillText('$'+(pMax-(pMax-pMin)*(i/5)).toFixed(2),ml-8,y+3); }}
-  ctx.fillStyle='#4a4a5e';ctx.textAlign='center';
-  const ds=Math.floor(n/6); for(let i=0;i<n;i+=ds)ctx.fillText(d.dates[i].slice(5),xS(i),H-8);
+  // Chart render
+  initChart();
+  if (!tvChart) return;
+  candleSeries.setData(cd.candles);
+  volSeries.setData(cd.volumes);
+  ma20Series.setData(layers.ma20 ? cd.ma20 : []);
+  ma50Series.setData(layers.ma50 ? cd.ma50 : []);
+  ma200Series.setData(layers.ma200 ? cd.ma200 : []);
 
-  if(layers.volume){{ const mx=Math.max(...d.volume),vh=ch*0.15; for(let i=0;i<n;i++){{ const x=xS(i),bw=Math.max(1,cw/n*0.6),bh=(d.volume[i]/mx)*vh; ctx.fillStyle=d.close[i]>=d.open[i]?'rgba(0,230,118,0.15)':'rgba(255,82,82,0.15)'; ctx.fillRect(x-bw/2,mt+ch-bh,bw,bh); }} }}
-
-  if(layers.ichimoku){{
-    for(let i=1;i<n;i++){{ const sa=d.senkou_a[i],sb=d.senkou_b[i],sap=d.senkou_a[i-1],sbp=d.senkou_b[i-1]; if(sa===null||sb===null||sap===null||sbp===null)continue; ctx.fillStyle=sa>=sb?'rgba(0,230,118,0.06)':'rgba(255,82,82,0.06)'; ctx.beginPath();ctx.moveTo(xS(i-1),yS(sap));ctx.lineTo(xS(i),yS(sa));ctx.lineTo(xS(i),yS(sb));ctx.lineTo(xS(i-1),yS(sbp));ctx.closePath();ctx.fill(); }}
-    const dL=(arr,clr)=>{{ ctx.strokeStyle=clr;ctx.lineWidth=1;ctx.beginPath();let s=false;for(let i=0;i<n;i++){{if(arr[i]===null){{s=false;continue;}}if(!s){{ctx.moveTo(xS(i),yS(arr[i]));s=true;}}else ctx.lineTo(xS(i),yS(arr[i]));}}ctx.stroke(); }};
-    dL(d.senkou_a,'rgba(0,230,118,0.35)');dL(d.senkou_b,'rgba(255,82,82,0.35)');
-    ctx.lineWidth=1.2;dL(d.tenkan,'rgba(24,255,255,0.6)');dL(d.kijun,'rgba(179,136,255,0.6)');
+  if (strikeLine) {{
+    candleSeries.removePriceLine(strikeLine);
+    strikeLine = null;
+  }}
+  if (layers.strike && r.opt_strike) {{
+    strikeLine = candleSeries.createPriceLine({{
+      price: r.opt_strike,
+      color: '#34d399',
+      lineWidth: 2,
+      lineStyle: LightweightCharts.LineStyle.Dashed,
+      axisLabelVisible: true,
+      title: `PUT $${{r.opt_strike}} (Δ${{Math.abs(r.opt_delta).toFixed(2)}} · ${{r.opt_dte}}d)`,
+    }});
   }}
 
-  if(layers.fib){{
-    const fc={{'0.236':'#ffab4066','0.382':'#ffab4088','0.5':'#ffab40aa','0.618':'#ffab40cc','0.786':'#ffab4088'}};
-    Object.entries(d.fib_levels).forEach(([l,v])=>{{ if(l.includes('High')||l.includes('Low'))return; const y=yS(v);if(y<mt||y>mt+ch)return; ctx.strokeStyle=fc[l]||'#ffab4066';ctx.lineWidth=1;ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(ml,y);ctx.lineTo(W-mr,y);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#ffab40';ctx.font='9px JetBrains Mono';ctx.textAlign='right';ctx.fillText(l+' $'+v.toFixed(2),W-mr,y-3); }});
+  const last = cd.candles[cd.candles.length - 1];
+  if (last) {{
+    const cls = last.close >= last.open ? 'var(--green-bright)' : 'var(--red-bright)';
+    document.getElementById('ohlcOverlay').innerHTML = `
+      <span>${{last.time}}</span>
+      <span>O <strong>${{last.open.toFixed(2)}}</strong></span>
+      <span>H <strong>${{last.high.toFixed(2)}}</strong></span>
+      <span>L <strong>${{last.low.toFixed(2)}}</strong></span>
+      <span>C <strong style="color:${{cls}}">${{last.close.toFixed(2)}}</strong></span>
+    `;
   }}
 
-  if(layers.ma){{
-    [[d.ma20,'rgba(68,138,255,0.6)'],[d.ma50,'rgba(179,136,255,0.6)']].forEach(([arr,clr])=>{{ ctx.strokeStyle=clr;ctx.lineWidth=1.5;ctx.setLineDash([]);ctx.beginPath();let s=false;for(let i=0;i<n;i++){{if(arr[i]===null){{s=false;continue;}}if(!s){{ctx.moveTo(xS(i),yS(arr[i]));s=true;}}else ctx.lineTo(xS(i),yS(arr[i]));}}ctx.stroke(); }});
-  }}
-
-  const cW=Math.max(1,Math.min(6,cw/n*0.7));
-  for(let i=0;i<n;i++){{ const x=xS(i),o=d.open[i],h=d.high[i],l=d.low[i],c=d.close[i],bull=c>=o; ctx.strokeStyle=bull?'#00e676':'#ff5252';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x,yS(h));ctx.lineTo(x,yS(l));ctx.stroke(); const tp=yS(Math.max(o,c)),bt=yS(Math.min(o,c)),bH=Math.max(1,bt-tp); if(bull){{ctx.fillStyle='#0a0a0f';ctx.fillRect(x-cW/2,tp,cW,bH);ctx.strokeRect(x-cW/2,tp,cW,bH);}}else{{ctx.fillStyle='#ff5252';ctx.fillRect(x-cW/2,tp,cW,bH);}} }}
-
-  const lp=d.close[n-1]; ctx.strokeStyle='rgba(255,255,255,0.3)';ctx.lineWidth=1;ctx.setLineDash([2,3]);ctx.beginPath();ctx.moveTo(ml,yS(lp));ctx.lineTo(W-mr,yS(lp));ctx.stroke();ctx.setLineDash([]);
+  applyVisibleRange(cd.candles);
 }}
 
-document.addEventListener('keydown',e=>{{ if(e.target.tagName==='INPUT')return; if(e.key==='ArrowDown'||e.key==='ArrowRight'){{e.preventDefault();nextTicker();}} if(e.key==='ArrowUp'||e.key==='ArrowLeft'){{e.preventDefault();prevTicker();}} if(e.key==='Enter'&&filteredData.length>0&&selectedIdx<0)selectTicker(filteredData[0].ticker,0); }});
-window.addEventListener('resize',()=>{{if(selectedTicker)drawChart(selectedTicker);}});
+function applyVisibleRange(candles) {{
+  if (!tvChart || !candles || !candles.length) return;
+  const total = candles.length;
+  const fromIdx = Math.max(0, total - currentRangeBars);
+  tvChart.timeScale().setVisibleLogicalRange({{ from: fromIdx, to: total + 4 }});
+}}
+
+function setRange(bars) {{
+  currentRangeBars = bars;
+  document.querySelectorAll('.tf-btn').forEach(b => b.classList.toggle('active', parseInt(b.dataset.tf) === bars));
+  if (selectedTicker && chartData[selectedTicker]) applyVisibleRange(chartData[selectedTicker].candles);
+}}
+
+function toggleLayer(name) {{
+  layers[name] = !layers[name];
+  document.querySelector(`[data-l="${{name}}"]`).classList.toggle('off', !layers[name]);
+  if (selectedTicker) renderDetail(selectedTicker);
+}}
+
+document.getElementById('searchInput').addEventListener('input', renderTable);
+document.addEventListener('keydown', e => {{
+  if (e.target.tagName === 'INPUT') return;
+  if (e.key === 'ArrowDown' || e.key === 'j') {{ e.preventDefault(); stepTicker(1); }}
+  if (e.key === 'ArrowUp' || e.key === 'k') {{ e.preventDefault(); stepTicker(-1); }}
+}});
 
 renderTable();
-if(filteredData.length>0)selectTicker(filteredData[0].ticker,0);
+if (filteredData.length > 0) selectTicker(filteredData[0].ticker, 0);
 </script>
 </body>
 </html>"""
@@ -1373,39 +1844,25 @@ if(filteredData.length>0)selectTicker(filteredData[0].ticker,0);
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Put Selling Scanner v2",
+        description="Put Selling Scanner v3 (CSP Wheel)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-WATCHLIST FORMATS:
-  .txt    one ticker per line (# for comments)
-  .csv    column named 'ticker' or 'symbol' (+ optional sector, notes)
-  .yaml   flat list or dict with 'tickers' key
-
-EXAMPLES:
-  %(prog)s                                 # default watchlist
-  %(prog)s -w my_puts.csv                  # custom CSV
-  %(prog)s -w universe.yaml --skip-iv      # YAML, skip IV (faster)
-  %(prog)s --min-price 10 --max-price 200  # price filter
-        """,
     )
-    parser.add_argument("--watchlist", "-w", help="Watchlist file (.txt, .csv, .yaml)")
-    parser.add_argument("--period", "-p", default="9mo", help="Data period (default: 9mo)")
+    parser.add_argument("--watchlist", "-w", help="Watchlist file (.yaml, .csv, .txt)")
+    parser.add_argument("--period", "-p", default="1y", help="Price history period (default: 1y)")
     parser.add_argument("--output", "-o", default="put_scanner_dashboard.html")
-    parser.add_argument("--skip-iv", action="store_true", help="Skip IV fetch (faster)")
-    parser.add_argument("--skip-earnings", action="store_true", help="Skip earnings-date fetch (faster)")
+    parser.add_argument("--skip-iv", action="store_true", help="Skip options chain fetch")
+    parser.add_argument("--skip-earnings", action="store_true", help="Skip earnings fetch")
     parser.add_argument("--min-price", type=float, default=None)
     parser.add_argument("--max-price", type=float, default=None)
-    parser.add_argument("--cache", action="store_true",
-                        help="Use cached data from data_pull.py instead of live yfinance")
-    parser.add_argument("--cache-dir", default=None,
-                        help="Specific cache directory (default: latest)")
+    parser.add_argument("--cache", action="store_true", help="Use cached data from data_pull.py")
+    parser.add_argument("--cache-dir", default=None, help="Specific cache directory")
     args = parser.parse_args()
 
     if args.watchlist:
         items = load_watchlist(args.watchlist)
         print(f"Loaded {len(items)} tickers from {args.watchlist}")
     else:
-        items = [{"symbol": t} for t in DEFAULT_WATCHLIST]
+        items = [_enrich_item_with_bucket(dict(x), DEFAULT_BUCKETS) for x in DEFAULT_WATCHLIST]
 
     cache_d = None
     if args.cache or args.cache_dir:
@@ -1418,10 +1875,13 @@ EXAMPLES:
         if meta:
             print(f"Using cache: {cache_d} (pulled {meta['pulled_at'][:16]}, {meta['n_tickers']} tickers)")
 
-    results, chart_data, ndx_snap = fetch_and_analyze(
-        items, args.period, skip_iv=args.skip_iv,
+    results, chart_data = fetch_and_analyze(
+        items,
+        period=args.period,
+        skip_iv=args.skip_iv,
         skip_earnings=args.skip_earnings,
-        min_price=args.min_price, max_price=args.max_price,
+        min_price=args.min_price,
+        max_price=args.max_price,
         cache_dir=cache_d,
     )
 
@@ -1429,38 +1889,22 @@ EXAMPLES:
         print("No results. Check your internet connection or watchlist.")
         sys.exit(1)
 
-    html = generate_html(results, chart_data, ndx_snap)
+    html = generate_html(results, chart_data)
     with open(args.output, "w") as f:
         f.write(html)
 
-    print(f"\n{'='*70}")
-    print(f"  Dashboard: {args.output}")
-    print(f"{'='*70}")
-    a = ndx_snap["accel_10"]
-    regime = "ACCELERATING — favorable for selling puts" if a > 0.5 else \
-             "DECELERATING — be selective, tighten strikes" if a < -0.5 else \
-             "NEUTRAL — normal selectivity"
-    print(f"\n  NDX   {ndx_snap['price']:.0f}")
-    print(f"  NDX\u2032  {ndx_snap['roc_10']:+.2f}%  (velocity)")
-    print(f"  NDX\u2033  {ndx_snap['accel_10']:+.2f}pp (acceleration)")
-    print(f"  Regime: {regime}\n")
-
-    print(f"  TOP 10:")
-    print(f"  {'#':<3} {'Ticker':<7} {'Score':<6} {'Price':<9} {'IV%':<6} {'ROC%':<7} {'f\u2032':<7} {'f\u2033':<7} {'Cloud':<7} {'ERN':<7}")
-    print(f"  {'-'*80}")
-    for i, r in enumerate(results[:10]):
-        iv_s = f"{r['iv']:.0f}%" if r["iv"] else "—"
-        roc_s = f"{r['opt_roc']:.1f}%" if r.get("opt_roc") else "—"
-        ern_s = f"{r.get('earnings_dte')}d⚠" if r.get('earnings_dte') is not None and r['earnings_dte'] <= 7 else (f"{r['earnings_dte']}d" if r.get('earnings_dte') is not None else "—")
-        print(f"  {i+1:<3} {r['ticker']:<7} {r['score']:<6} ${r['price']:<8.2f} {iv_s:<6} {roc_s:<7} "
-              f"{r['ROC_10']:<+6.1f}% {r.get('accel',0):<+6.1f} {r['cloud_status']:<7} {ern_s:<7}")
-
-    # Earnings warning: highlight any top-ranked name with imminent earnings
-    imminent = [r for r in results[:20] if r.get("earnings_dte") is not None and r["earnings_dte"] <= 7]
-    if imminent:
-        print(f"\n  \u26a0  EARNINGS WARNING: {len(imminent)} top-20 ticker(s) with earnings in \u22647 days:")
-        for r in imminent:
-            print(f"     {r['ticker']:<6}  earnings in {r['earnings_dte']:>2}d ({r['earnings_date']}) — binary gap risk for put sellers")
+    print(f"\n{'='*72}")
+    print(f"  Dashboard: {args.output}  ({len(results)} tickers)")
+    print(f"{'='*72}")
+    print(f"  {'TICKER':<7} {'BUCKET':<11} {'SCORE':>5} {'TREND':<5} {'DAY%':>7} {'IVR':>5} {'30dΔ30/mo':>10} {'WHEEL PUT':>14}")
+    print(f"  {'-'*70}")
+    for r in results[:10]:
+        chg = f"{r['day_change_pct']:+.1f}%" if r['day_change_pct'] is not None else "—"
+        ivr = f"{r['iv_rank']}" if r['iv_rank'] is not None else "—"
+        p30 = f"{r['p30_roc_month']:.2f}%/mo" if r['p30_roc_month'] is not None else "—"
+        put = f"${r['opt_strike']:.0f} ({r['opt_yield_month']:.1f}%/m)" if r['opt_strike'] and r['opt_yield_month'] is not None else "—"
+        print(f"  {r['ticker']:<7} {r['bucket_label']:<11} {r['score']:>5} {r['trend_state']:<5} {chg:>7} {ivr:>5} {p30:>10} {put:>14}")
+    print()
 
 
 if __name__ == "__main__":

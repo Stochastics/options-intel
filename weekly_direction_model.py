@@ -149,8 +149,9 @@ def load_watchlist(path):
     if isinstance(data, list):
         entries = data
     elif isinstance(data, dict):
-        entries = (data.get("tickers") or data.get("watchlist")
-                   or data.get("symbols") or [])
+        root = data.get("options_bag") if isinstance(data.get("options_bag"), dict) else data
+        entries = (root.get("tickers") or root.get("watchlist")
+                   or root.get("symbols") or [])
     else:
         sys.exit(f"ERROR: unrecognized YAML structure in {path}")
 

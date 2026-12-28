@@ -66,13 +66,14 @@ def load_tickers(path: Path) -> list[str]:
     """Load symbols from the existing YAML watchlist without importing scanners."""
     with path.open() as handle:
         payload = yaml.safe_load(handle) or {}
-    entries = payload.get("tickers", payload) if isinstance(payload, dict) else payload
+    root = payload.get("options_bag") if isinstance(payload, dict) and isinstance(payload.get("options_bag"), dict) else payload
+    entries = root.get("tickers", root) if isinstance(root, dict) else root
     if not isinstance(entries, list):
         raise ValueError(f"{path} must contain a ticker list")
 
     tickers: list[str] = []
     for entry in entries:
-        symbol = entry.get("symbol") if isinstance(entry, dict) else entry
+        symbol = (entry.get("symbol") or entry.get("ticker")) if isinstance(entry, dict) else entry
         if not symbol:
             continue
         symbol = str(symbol).strip().upper()

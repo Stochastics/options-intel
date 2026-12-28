@@ -40,6 +40,7 @@ import pandas as pd
 import yfinance as yf
 
 from cache_utils import load_price, load_options, load_earnings, latest_cache_dir
+from scanner_v3_ui import build_lwc_data, render_long_call_html
 
 try:
     import yaml
@@ -130,7 +131,8 @@ def _load_yaml(path):
     if isinstance(data, list):
         entries = data
     elif isinstance(data, dict):
-        entries = data.get("tickers") or data.get("watchlist") or data.get("symbols") or []
+        root = data.get("options_bag") if isinstance(data.get("options_bag"), dict) else data
+        entries = root.get("tickers") or root.get("watchlist") or root.get("symbols") or []
     else:
         print(f"ERROR: Unrecognized YAML structure in {path}")
         sys.exit(1)
@@ -144,8 +146,11 @@ def _load_yaml(path):
                 item = {"symbol": sym}
                 if entry.get("sector"):
                     item["sector"] = entry["sector"]
-                if entry.get("notes"):
-                    item["notes"] = entry["notes"]
+                note = entry.get("notes") or entry.get("note")
+                if note:
+                    item["notes"] = str(note).strip()
+                if entry.get("risk_bucket"):
+                    item["risk_bucket"] = str(entry["risk_bucket"]).strip().lower()
                 items.append(item)
     return items
 
@@ -797,8 +802,17 @@ def fetch_and_analyze(items, period="2y", skip_iv=False, skip_backtest=False,
                 print(f"no-signal (score:{score})")
                 continue
 
+            close_s = df["Close"].dropna()
+            day_change_pct = (
+                round(((price / float(close_s.iloc[-2])) - 1.0) * 100.0, 2)
+                if len(close_s) >= 2 and float(close_s.iloc[-2]) > 0
+                else None
+            )
             row = {
                 "ticker": ticker, "sector": sector, "notes": notes,
+                "risk_bucket": (item.get("risk_bucket") or "blue_chip").strip().lower(),
+                "bucket_label": "Medium Risk" if (item.get("risk_bucket") or "").strip().lower() == "medium_risk" else "Blue Chip",
+                "day_change_pct": day_change_pct,
                 "price": price,
                 "score": score,
                 "signal_fires": sig["signal_fires"],
@@ -829,52 +843,34 @@ def fetch_and_analyze(items, period="2y", skip_iv=False, skip_backtest=False,
             }
             results.append(row)
 
-            # Chart data — last 300 bars + historical signal markers
-            cdf = df.tail(300).copy()
-            tenkan, kijun, senk_a, senk_b = compute_ichimoku(df)
-            ma20 = df["Close"].rolling(20).mean()
-            ma50 = df["Close"].rolling(50).mean()
-            ma200 = df["Close"].rolling(200).mean()
-            fib_levels = compute_fib_levels(df)
-
-            cdf_tenkan = tenkan.loc[cdf.index]
-            cdf_kijun = kijun.loc[cdf.index]
-            cdf_senka = senk_a.loc[cdf.index]
-            cdf_senkb = senk_b.loc[cdf.index]
-            cdf_ma20 = ma20.loc[cdf.index]
-            cdf_ma50 = ma50.loc[cdf.index]
-            cdf_ma200 = ma200.loc[cdf.index]
-
-            # Signal markers for the chart — only the ones within display window
-            chart_signals = []
+            # Chart data (Lightweight Charts v3) — last 260 bars + historical signal markers
+            df_chart = df.copy()
+            df_chart["MA_20"] = df_chart["Close"].rolling(20).mean()
+            df_chart["MA_50"] = df_chart["Close"].rolling(50).mean()
+            df_chart["MA_200"] = df_chart["Close"].rolling(200).mean()
+            lwc_markers = []
             if bt and bt["events"]:
-                display_start = df.index.get_loc(cdf.index[0])
                 for ev in bt["events"]:
-                    if ev["idx"] >= display_start:
-                        chart_signals.append({
-                            "date": ev["date"],
-                            "price": ev["entry_price"],
-                            "ret_90d": ev["returns"].get("90"),
-                        })
-
-            chart_data[ticker] = {
-                "dates": [d.strftime("%Y-%m-%d") for d in cdf.index],
-                "open": [round(float(x), 2) for x in cdf["Open"]],
-                "high": [round(float(x), 2) for x in cdf["High"]],
-                "low": [round(float(x), 2) for x in cdf["Low"]],
-                "close": [round(float(x), 2) for x in cdf["Close"]],
-                "volume": [int(x) for x in cdf["Volume"]],
-                "ma20": [round(float(x), 2) if not np.isnan(x) else None for x in cdf_ma20],
-                "ma50": [round(float(x), 2) if not np.isnan(x) else None for x in cdf_ma50],
-                "ma200": [round(float(x), 2) if not np.isnan(x) else None for x in cdf_ma200],
-                "tenkan": [round(float(x), 2) if not np.isnan(x) else None for x in cdf_tenkan],
-                "kijun": [round(float(x), 2) if not np.isnan(x) else None for x in cdf_kijun],
-                "senkou_a": [round(float(x), 2) if not np.isnan(x) else None for x in cdf_senka],
-                "senkou_b": [round(float(x), 2) if not np.isnan(x) else None for x in cdf_senkb],
-                "fib_levels": {k: round(v, 2) for k, v in fib_levels.items()},
-                "signals": chart_signals,
-                "bt_stats": bt_stats,
-            }
+                    r90 = ev["returns"].get("90")
+                    col = (
+                        "#34d399" if (r90 is not None and r90 >= 5)
+                        else "#f59e0b" if (r90 is not None and r90 >= 0)
+                        else "#ef5350" if r90 is not None
+                        else "#2dd4bf"
+                    )
+                    lwc_markers.append({
+                        "time": ev["date"],
+                        "position": "belowBar",
+                        "color": col,
+                        "shape": "arrowUp",
+                        "text": f"{r90:+.0f}%" if r90 is not None else "SIG",
+                    })
+            chart_data[ticker] = build_lwc_data(
+                df_chart,
+                max_bars=260,
+                line_cols={"ma20": "MA_20", "ma50": "MA_50", "ma200": "MA_200"},
+                markers=lwc_markers,
+            )
 
             flags = []
             if sig["signal_fires"]: flags.append("SIGNAL")
@@ -901,535 +897,7 @@ def fetch_and_analyze(items, period="2y", skip_iv=False, skip_backtest=False,
 # ═══════════════════════════════════════════════════════════════════════════
 
 def generate_html(results, chart_data, ndx_snapshot):
-    table_json = json.dumps([{
-        "ticker": r["ticker"], "sector": r.get("sector", ""),
-        "notes": r.get("notes", ""),
-        "price": round(r["price"], 2),
-        "score": r["score"],
-        "signal": r["signal_fires"],
-        "trend": r["trend_up"],
-        "pullback": r["pullback_present"],
-        "rsi": round(r["rsi"], 1),
-        "roc21": round(r["roc_21"], 1),
-        "roc63": round(r["roc_63"], 1),
-        "ret1y": round(r["ret_1y"], 1) if r["ret_1y"] is not None else None,
-        "mdd1y": round(r["mdd_1y"], 1),
-        "dd20h": round(r["dd_from_20h"], 1),
-        "dd52wh": round(r["dd_from_52wh"], 1),
-        "dist50": round(r["dist_50ma_pct"], 1),
-        "dist200": round(r["dist_200ma_pct"], 1),
-        "slope50": round(r["slope_50"], 1),
-        "slope200": round(r["slope_200"], 1),
-        "cloud": r["cloud_status"],
-        "macdUp": r["macd_turning_up"],
-        "atrPct": round(r["atr_pct"], 2),
-        "relStr": round(r["rel_strength"], 1),
-        "iv": r["iv"],
-        "ivRank": r["iv_rank"],
-        "consStrike": r["conservative_strike"],
-        "aggStrike": r["aggressive_strike"],
-        "dte": r["suggested_dte"],
-        "earningsDte": r.get("earnings_dte"),
-        "earningsDate": r.get("earnings_date"),
-        # backtest pulled out for sorting
-        "btN": r["bt_stats"]["n_signals"] if r["bt_stats"] else None,
-        "btWin90": r["bt_stats"].get("win_rate_90d") if r["bt_stats"] else None,
-        "btAvg90": r["bt_stats"].get("avg_ret_90d") if r["bt_stats"] else None,
-        "btWin45": r["bt_stats"].get("win_rate_45d") if r["bt_stats"] else None,
-        "btAvg45": r["bt_stats"].get("avg_ret_45d") if r["bt_stats"] else None,
-        "btWin180": r["bt_stats"].get("win_rate_180d") if r["bt_stats"] else None,
-        "btAvg180": r["bt_stats"].get("avg_ret_180d") if r["bt_stats"] else None,
-        "btPf90": r["bt_stats"].get("pf_90d") if r["bt_stats"] else None,
-    } for r in results])
-
-    charts_json = json.dumps(chart_data)
-    ndx_json = json.dumps(ndx_snapshot)
-
-    html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Long Call / LEAPS Scanner</title>
-<style>
-  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap');
-  :root {{
-    --bg: #0a0a0f; --surface: #12121a; --surface2: #1a1a26;
-    --border: #2a2a3a; --text: #e0e0e8; --text-dim: #7a7a8e;
-    --green: #00e676; --green-dim: #00e67633;
-    --red: #ff5252; --red-dim: #ff525233;
-    --amber: #ffab40; --amber-dim: #ffab4033;
-    --blue: #448aff; --purple: #b388ff; --cyan: #18ffff;
-    --pink: #ff4081;
-  }}
-  * {{ margin:0; padding:0; box-sizing:border-box; }}
-  body {{ background:var(--bg); color:var(--text); font-family:'JetBrains Mono',monospace; font-size:13px; overflow-x:hidden; }}
-
-  .header {{ padding:12px 20px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; background:var(--surface); flex-wrap:wrap; gap:8px; }}
-  .header h1 {{ font-family:'Space Grotesk',sans-serif; font-size:18px; font-weight:700; color:var(--cyan); letter-spacing:-0.5px; }}
-  .ndx-strip {{ display:flex; gap:4px; align-items:center; flex-wrap:wrap; }}
-  .ndx-chip {{ background:var(--surface2); border:1px solid var(--border); border-radius:4px; padding:3px 8px; font-size:11px; display:flex; flex-direction:column; align-items:center; gap:0; min-width:85px; }}
-  .ndx-chip .label {{ font-size:8px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.5px; }}
-  .ndx-chip .val {{ font-size:12px; font-weight:600; }}
-  .header .meta {{ color:var(--text-dim); font-size:11px; }}
-
-  .layout {{ display:grid; grid-template-columns:720px 1fr; height:calc(100vh - 60px); }}
-
-  .table-panel {{ border-right:1px solid var(--border); overflow-y:auto; display:flex; flex-direction:column; }}
-  .table-panel::-webkit-scrollbar {{ width:4px; }}
-  .table-panel::-webkit-scrollbar-thumb {{ background:var(--border); border-radius:2px; }}
-
-  .filter-bar {{ position:sticky; top:0; z-index:10; background:var(--surface); padding:7px 10px; border-bottom:1px solid var(--border); display:flex; gap:5px; align-items:center; flex-wrap:wrap; }}
-  .filter-bar input[type="text"] {{ width:110px; background:var(--bg); border:1px solid var(--border); color:var(--text); padding:4px 7px; border-radius:4px; font-family:inherit; font-size:11px; outline:none; }}
-  .filter-bar input[type="text"]:focus {{ border-color:var(--cyan); }}
-  .range-filter {{ display:flex; align-items:center; gap:2px; font-size:10px; color:var(--text-dim); }}
-  .range-filter input[type="number"] {{ width:52px; background:var(--bg); border:1px solid var(--border); color:var(--text); padding:4px 4px; border-radius:3px; font-family:inherit; font-size:11px; outline:none; -moz-appearance:textfield; }}
-  .range-filter input[type="number"]::-webkit-outer-spin-button,
-  .range-filter input[type="number"]::-webkit-inner-spin-button {{ -webkit-appearance:none; }}
-  .range-filter input:focus {{ border-color:var(--cyan); }}
-  .filter-btn {{ background:var(--surface2); border:1px solid var(--border); color:var(--text-dim); padding:4px 7px; border-radius:4px; cursor:pointer; font-family:inherit; font-size:10px; white-space:nowrap; }}
-  .filter-btn:hover {{ color:var(--text); border-color:var(--text-dim); }}
-  .filter-btn.active {{ color:var(--cyan); border-color:var(--cyan); }}
-  .filter-sep {{ width:1px; height:18px; background:var(--border); }}
-
-  table {{ width:100%; border-collapse:collapse; }}
-  thead th {{ position:sticky; top:38px; background:var(--surface); padding:5px 5px; text-align:left; font-size:9px; font-weight:600; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.5px; border-bottom:1px solid var(--border); cursor:pointer; user-select:none; white-space:nowrap; }}
-  thead th:hover {{ color:var(--text); }}
-  thead th.sorted {{ color:var(--cyan); }}
-  tbody tr {{ border-bottom:1px solid var(--border); cursor:pointer; transition:background 0.15s; }}
-  tbody tr:hover {{ background:var(--surface2); }}
-  tbody tr.selected {{ background:#18ffff22; }}
-  tbody tr.signal td:first-child {{ border-left:3px solid var(--cyan); padding-left:4px; }}
-  td {{ padding:5px 5px; white-space:nowrap; font-size:11px; }}
-  td.ticker-cell {{ font-weight:600; color:var(--text); font-size:12px; }}
-  td.num {{ text-align:right; font-variant-numeric:tabular-nums; }}
-
-  .score-bar {{ display:inline-flex; align-items:center; gap:4px; }}
-  .score-bar .bar {{ width:30px; height:5px; background:var(--surface2); border-radius:3px; overflow:hidden; }}
-  .score-bar .bar .fill {{ height:100%; border-radius:3px; }}
-  .pill {{ padding:2px 5px; border-radius:3px; font-size:9px; font-weight:600; }}
-  .pill-green {{ background:var(--green-dim); color:var(--green); }}
-  .pill-red {{ background:var(--red-dim); color:var(--red); }}
-  .pill-amber {{ background:var(--amber-dim); color:var(--amber); }}
-  .pill-cyan {{ background:#18ffff22; color:var(--cyan); }}
-
-  .chart-panel {{ display:flex; flex-direction:column; overflow:hidden; }}
-  .chart-header {{ padding:10px 20px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; background:var(--surface); }}
-  .chart-ticker {{ font-family:'Space Grotesk',sans-serif; font-size:22px; font-weight:700; }}
-  .chart-price {{ font-size:18px; margin-left:12px; color:var(--text-dim); }}
-  .chart-nav {{ display:flex; gap:8px; }}
-  .chart-nav button {{ background:var(--surface2); border:1px solid var(--border); color:var(--text); padding:6px 14px; border-radius:4px; cursor:pointer; font-family:inherit; font-size:12px; font-weight:500; }}
-  .chart-nav button:hover {{ border-color:var(--cyan); color:var(--cyan); }}
-  .chart-stats {{ display:flex; gap:12px; padding:7px 20px; border-bottom:1px solid var(--border); background:var(--surface); flex-wrap:wrap; }}
-  .stat-item {{ display:flex; flex-direction:column; gap:0; }}
-  .stat-label {{ font-size:8px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.5px; }}
-  .stat-value {{ font-size:13px; font-weight:600; }}
-  .bt-panel {{ padding:8px 20px; border-bottom:1px solid var(--border); background:var(--surface); display:flex; gap:16px; font-size:11px; flex-wrap:wrap; }}
-  .bt-horizon {{ display:flex; gap:6px; align-items:center; padding:3px 8px; background:var(--surface2); border:1px solid var(--border); border-radius:4px; }}
-  .bt-horizon .h-label {{ font-size:9px; color:var(--text-dim); text-transform:uppercase; }}
-  .trade-panel {{ padding:8px 20px; border-bottom:1px solid var(--border); background:var(--surface); display:flex; gap:14px; font-size:11px; flex-wrap:wrap; align-items:center; }}
-  .trade-chip {{ background:var(--surface2); border:1px solid var(--border); padding:4px 10px; border-radius:4px; }}
-  .trade-chip .t-label {{ font-size:9px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.5px; }}
-  .trade-chip .t-value {{ font-weight:600; font-size:12px; }}
-  .chart-area {{ flex:1; position:relative; overflow:hidden; }}
-  canvas {{ display:block; width:100%; height:100%; }}
-  .chart-legend {{ padding:7px 20px; border-top:1px solid var(--border); display:flex; gap:16px; flex-wrap:wrap; font-size:10px; color:var(--text-dim); background:var(--surface); }}
-  .legend-item {{ display:flex; align-items:center; gap:4px; cursor:pointer; opacity:0.8; }}
-  .legend-item:hover {{ opacity:1; }}
-  .legend-item.disabled {{ opacity:0.3; }}
-  .legend-dot {{ width:8px; height:8px; border-radius:2px; }}
-  .empty-state {{ display:flex; align-items:center; justify-content:center; height:100%; color:var(--text-dim); font-size:14px; flex-direction:column; gap:8px; }}
-  .empty-state .arrow {{ font-size:24px; }}
-  .keyboard-hint {{ position:fixed; bottom:10px; right:14px; background:var(--surface); border:1px solid var(--border); border-radius:6px; padding:5px 10px; font-size:10px; color:var(--text-dim); display:flex; gap:12px; z-index:100; }}
-  .keyboard-hint kbd {{ background:var(--surface2); padding:1px 5px; border-radius:3px; border:1px solid var(--border); font-family:inherit; font-size:10px; }}
-</style>
-</head>
-<body>
-
-<div class="header">
-  <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
-    <h1>LONG CALL / LEAPS SCANNER</h1>
-    <div class="ndx-strip" id="ndxStrip"></div>
-  </div>
-  <div class="meta">Generated {datetime.now().strftime("%Y-%m-%d %H:%M")} &middot; <span id="tickerCount"></span> tickers &middot; <span id="signalCount"></span> signals firing</div>
-</div>
-
-<div class="layout">
-  <div class="table-panel">
-    <div class="filter-bar">
-      <input type="text" id="searchInput" placeholder="Search...">
-      <div class="filter-sep"></div>
-      <div class="range-filter">
-        <span>$</span>
-        <input type="number" id="priceMin" placeholder="Min">
-        <span>&ndash;</span>
-        <input type="number" id="priceMax" placeholder="Max">
-      </div>
-      <div class="filter-sep"></div>
-      <button class="filter-btn" id="sigBtn" onclick="toggleFilter('signal')">Signal Only</button>
-      <button class="filter-btn" id="trendBtn" onclick="toggleFilter('trend')">Trend Up</button>
-      <button class="filter-btn" id="edgeBtn" onclick="toggleFilter('edge')" title="Backtest win rate &ge;60% at 90d">BT Edge</button>
-      <button class="filter-btn" id="cheapivBtn" onclick="toggleFilter('cheapiv')" title="IV under 35%">Cheap IV</button>
-      <button class="filter-btn" id="noErnBtn" onclick="toggleFilter('noern')" title="Hide tickers with earnings in &le;21 days">No Earnings Risk</button>
-      <button class="filter-btn" id="topBtn" onclick="toggleFilter('top10')">Top 10</button>
-    </div>
-    <table>
-      <thead><tr>
-        <th onclick="sortTable('ticker')">Ticker</th>
-        <th onclick="sortTable('score')" class="sorted">Score</th>
-        <th onclick="sortTable('price')">Price</th>
-        <th onclick="sortTable('dd20h')" title="Drawdown from 20-day high">DD 20d</th>
-        <th onclick="sortTable('rsi')">RSI</th>
-        <th onclick="sortTable('ret1y')" title="1-year return">1Y</th>
-        <th onclick="sortTable('dist50')" title="% distance from 50MA">vs 50MA</th>
-        <th onclick="sortTable('cloud')">Cloud</th>
-        <th onclick="sortTable('earningsDte')" title="Days until next earnings">ERN</th>
-        <th onclick="sortTable('btWin90')" title="Backtest 90d win rate">BT Win</th>
-        <th onclick="sortTable('btAvg90')" title="Backtest 90d avg return">BT Avg</th>
-        <th onclick="sortTable('iv')">IV</th>
-      </tr></thead>
-      <tbody id="tableBody"></tbody>
-    </table>
-  </div>
-
-  <div class="chart-panel">
-    <div class="chart-header" id="chartHeader" style="display:none;">
-      <div style="display:flex;align-items:baseline;">
-        <span class="chart-ticker" id="chartTicker"></span>
-        <span class="chart-price" id="chartPrice"></span>
-      </div>
-      <div class="chart-nav">
-        <button onclick="prevTicker()">&#9664; Prev</button>
-        <button onclick="nextTicker()">Next &#9654;</button>
-      </div>
-    </div>
-    <div class="chart-stats" id="chartStats" style="display:none;"></div>
-    <div class="trade-panel" id="tradePanel" style="display:none;"></div>
-    <div class="bt-panel" id="btPanel" style="display:none;"></div>
-    <div class="chart-area" id="chartArea">
-      <div class="empty-state" id="emptyState">
-        <div class="arrow">&larr;</div>
-        <div>Select a ticker to view chart</div>
-        <div style="font-size:11px;">Arrow keys to navigate</div>
-      </div>
-      <canvas id="mainChart" style="display:none;"></canvas>
-    </div>
-    <div class="chart-legend" id="chartLegend" style="display:none;">
-      <div class="legend-item" data-layer="ma" onclick="toggleLayer('ma')"><div class="legend-dot" style="background:var(--purple);"></div>50/200 MA</div>
-      <div class="legend-item" data-layer="ichimoku" onclick="toggleLayer('ichimoku')"><div class="legend-dot" style="background:var(--cyan);"></div>Cloud</div>
-      <div class="legend-item" data-layer="fib" onclick="toggleLayer('fib')"><div class="legend-dot" style="background:var(--amber);"></div>Fibs</div>
-      <div class="legend-item" data-layer="signals" onclick="toggleLayer('signals')"><div class="legend-dot" style="background:var(--cyan);border:1px solid var(--cyan);"></div>BT Signals</div>
-      <div class="legend-item" data-layer="volume" onclick="toggleLayer('volume')"><div class="legend-dot" style="background:var(--blue);opacity:0.5;"></div>Vol</div>
-    </div>
-  </div>
-</div>
-
-<div class="keyboard-hint">
-  <span><kbd>&uarr;</kbd><kbd>&darr;</kbd> Navigate</span>
-  <span><kbd>Enter</kbd> Select</span>
-</div>
-
-<script>
-const tableData = {table_json};
-const chartData = {charts_json};
-const ndxSnap = {ndx_json};
-
-let sortCol='score', sortDir=-1, selectedTicker=null, selectedIdx=-1;
-let activeFilters=new Set(['signal']), filteredData=[...tableData];
-let layers={{ma:true,ichimoku:true,fib:false,signals:true,volume:true}};
-
-document.getElementById('sigBtn').classList.add('active');  // signal filter on by default
-document.getElementById('tickerCount').textContent = tableData.length;
-document.getElementById('signalCount').textContent = tableData.filter(r=>r.signal).length;
-
-// Market context strip
-(function() {{
-  const el = document.getElementById('ndxStrip');
-  const c = v => v > 0 ? 'var(--green)' : v < 0 ? 'var(--red)' : 'var(--text)';
-  const s = v => v > 0 ? '+' : '';
-  el.innerHTML = `
-    <div class="ndx-chip"><span class="label">NDX</span><span class="val">${{ndxSnap.price.toFixed(0)}}</span></div>
-    <div class="ndx-chip"><span class="label">NDX\u2032 velocity</span><span class="val" style="color:${{c(ndxSnap.roc_10)}}">${{s(ndxSnap.roc_10)}}${{ndxSnap.roc_10.toFixed(2)}}%</span></div>
-    <div class="ndx-chip"><span class="label">NDX\u2033 accel</span><span class="val" style="color:${{c(ndxSnap.accel_10)}}">${{s(ndxSnap.accel_10)}}${{ndxSnap.accel_10.toFixed(2)}}pp</span></div>
-  `;
-}})();
-
-function getFilters() {{
-  return {{
-    search: document.getElementById('searchInput').value.toUpperCase(),
-    priceMin: parseFloat(document.getElementById('priceMin').value) || null,
-    priceMax: parseFloat(document.getElementById('priceMax').value) || null,
-  }};
-}}
-
-function applyFilters(data) {{
-  const f = getFilters();
-  if (f.search) data = data.filter(r => r.ticker.includes(f.search) || (r.sector||'').toUpperCase().includes(f.search));
-  if (f.priceMin !== null) data = data.filter(r => r.price >= f.priceMin);
-  if (f.priceMax !== null) data = data.filter(r => r.price <= f.priceMax);
-  if (activeFilters.has('signal')) data = data.filter(r => r.signal);
-  if (activeFilters.has('trend')) data = data.filter(r => r.trend);
-  if (activeFilters.has('edge')) data = data.filter(r => r.btWin90 !== null && r.btN >= 3 && r.btWin90 >= 60);
-  if (activeFilters.has('cheapiv')) data = data.filter(r => r.iv !== null && r.iv < 35);
-  if (activeFilters.has('noern')) data = data.filter(r => r.earningsDte === null || r.earningsDte === undefined || r.earningsDte > 21);
-  data.sort((a,b) => {{
-    let av=a[sortCol], bv=b[sortCol];
-    if (av===null||av===undefined) av = sortDir<0 ? -99999 : 99999;
-    if (bv===null||bv===undefined) bv = sortDir<0 ? -99999 : 99999;
-    return (av>bv?1:av<bv?-1:0)*sortDir;
-  }});
-  if (activeFilters.has('top10')) data = data.slice(0,10);
-  return data;
-}}
-
-function fmtPct(v, digits=1) {{
-  if (v===null||v===undefined) return '—';
-  return (v>0?'+':'')+v.toFixed(digits)+'%';
-}}
-
-function renderTable() {{
-  filteredData = applyFilters([...tableData]);
-  document.getElementById('tableBody').innerHTML = filteredData.map((r,i) => {{
-    const scoreCol = r.score>=70?'var(--green)':r.score>=50?'var(--amber)':'var(--red)';
-    const rsiCol = r.rsi<35?'var(--cyan)':r.rsi>70?'var(--red)':r.rsi>=35&&r.rsi<=55?'var(--green)':'var(--text)';
-    const dd20Col = r.dd20h<=-2&&r.dd20h>=-12?'var(--cyan)':r.dd20h<-12?'var(--red)':'var(--text)';
-    const btWinCol = r.btWin90===null?'var(--text-dim)':r.btWin90>=70?'var(--green)':r.btWin90>=50?'var(--amber)':'var(--red)';
-    const btAvgCol = r.btAvg90===null?'var(--text-dim)':r.btAvg90>=5?'var(--green)':r.btAvg90>=0?'var(--amber)':'var(--red)';
-    const ivCol = r.iv===null?'var(--text-dim)':r.iv<30?'var(--green)':r.iv>60?'var(--red)':'var(--text)';
-    const ernCol = r.earningsDte===null||r.earningsDte===undefined?'var(--text-dim)':r.earningsDte<=14?'var(--red)':r.earningsDte<=30?'var(--amber)':'var(--green)';
-    const ernTxt = r.earningsDte===null||r.earningsDte===undefined?'—':(r.earningsDte<=14?'⚠':'')+r.earningsDte+'d';
-    const ernTitle = r.earningsDate?'Next earnings: '+r.earningsDate:'No earnings date available';
-    return `
-    <tr class="${{r.ticker===selectedTicker?'selected':''}} ${{r.signal?'signal':''}}" onclick="selectTicker('${{r.ticker}}',${{i}})" id="row-${{r.ticker}}">
-      <td class="ticker-cell">${{r.ticker}}${{r.sector?'<br><span style=\\"font-size:8px;color:var(--text-dim);font-weight:400\\">'+r.sector+'</span>':''}}</td>
-      <td class="num"><div class="score-bar"><span>${{r.score}}</span><div class="bar"><div class="fill" style="width:${{r.score}}%;background:${{scoreCol}}"></div></div></div></td>
-      <td class="num">${{r.price.toFixed(2)}}</td>
-      <td class="num" style="color:${{dd20Col}}">${{r.dd20h.toFixed(1)}}%</td>
-      <td class="num" style="color:${{rsiCol}}">${{r.rsi.toFixed(0)}}</td>
-      <td class="num" style="color:${{r.ret1y===null?'var(--text-dim)':r.ret1y>0?'var(--green)':'var(--red)'}}">${{r.ret1y===null?'—':fmtPct(r.ret1y,0)}}</td>
-      <td class="num" style="color:${{r.dist50>0?'var(--green)':'var(--red)'}}">${{fmtPct(r.dist50,1)}}</td>
-      <td><span class="pill ${{r.cloud==='ABOVE'?'pill-green':r.cloud==='IN'?'pill-amber':'pill-red'}}">${{r.cloud}}</span></td>
-      <td class="num" style="color:${{ernCol}}" title="${{ernTitle}}">${{ernTxt}}</td>
-      <td class="num" style="color:${{btWinCol}}" title="${{r.btN?r.btN+' signals in backtest':'no backtest'}}">${{r.btWin90===null?'—':r.btWin90.toFixed(0)+'%'}}</td>
-      <td class="num" style="color:${{btAvgCol}}">${{r.btAvg90===null?'—':fmtPct(r.btAvg90,1)}}</td>
-      <td class="num" style="color:${{ivCol}}">${{r.iv===null?'—':r.iv.toFixed(0)+'%'}}</td>
-    </tr>
-  `;}}).join('');
-}}
-
-function sortTable(col) {{
-  if (sortCol===col) sortDir*=-1; else {{ sortCol=col; sortDir=col==='ticker'||col==='cloud'?1:-1; }}
-  document.querySelectorAll('th').forEach(t=>t.classList.remove('sorted'));
-  event.target.classList.add('sorted');
-  renderTable();
-}}
-
-function toggleFilter(name) {{
-  activeFilters.has(name)?activeFilters.delete(name):activeFilters.add(name);
-  ['signal','trend','edge','cheapiv','noern','top10'].forEach(k=>{{
-    const btnId = {{signal:'sigBtn',trend:'trendBtn',edge:'edgeBtn',cheapiv:'cheapivBtn',noern:'noErnBtn',top10:'topBtn'}}[k];
-    document.getElementById(btnId).classList.toggle('active',activeFilters.has(k));
-  }});
-  renderTable();
-}}
-
-['searchInput','priceMin','priceMax'].forEach(id=>document.getElementById(id).addEventListener('input',renderTable));
-
-function selectTicker(t,i){{ selectedTicker=t; selectedIdx=i; renderTable(); drawChart(t); }}
-function prevTicker(){{ if(!filteredData.length)return; selectedIdx=(selectedIdx-1+filteredData.length)%filteredData.length; selectTicker(filteredData[selectedIdx].ticker,selectedIdx); document.getElementById('row-'+filteredData[selectedIdx].ticker)?.scrollIntoView({{block:'nearest'}}); }}
-function nextTicker(){{ if(!filteredData.length)return; selectedIdx=(selectedIdx+1)%filteredData.length; selectTicker(filteredData[selectedIdx].ticker,selectedIdx); document.getElementById('row-'+filteredData[selectedIdx].ticker)?.scrollIntoView({{block:'nearest'}}); }}
-function toggleLayer(l){{ layers[l]=!layers[l]; document.querySelector(`[data-layer="${{l}}"]`).classList.toggle('disabled',!layers[l]); if(selectedTicker)drawChart(selectedTicker); }}
-
-function drawChart(ticker) {{
-  const d=chartData[ticker]; if(!d) return;
-  const info=tableData.find(r=>r.ticker===ticker);
-  document.getElementById('chartHeader').style.display='flex';
-  document.getElementById('chartStats').style.display='flex';
-  document.getElementById('tradePanel').style.display='flex';
-  document.getElementById('btPanel').style.display='flex';
-  document.getElementById('chartLegend').style.display='flex';
-  document.getElementById('emptyState').style.display='none';
-  const canvas=document.getElementById('mainChart'); canvas.style.display='block';
-  document.getElementById('chartTicker').textContent=ticker;
-  document.getElementById('chartTicker').style.color=info.score>=70?'var(--green)':info.score>=50?'var(--amber)':'var(--red)';
-  document.getElementById('chartPrice').textContent='$'+d.close[d.close.length-1].toFixed(2);
-
-  const sigPill = info.signal ? '<span class="pill pill-cyan">SIGNAL</span>' : '<span class="pill pill-amber">no signal</span>';
-  const trendPill = info.trend ? '<span class="pill pill-green">UP</span>' : '<span class="pill pill-red">NOT UP</span>';
-  const pullPill = info.pullback ? '<span class="pill pill-cyan">YES</span>' : '<span class="pill pill-amber">no</span>';
-
-  document.getElementById('chartStats').innerHTML = `
-    <div class="stat-item"><span class="stat-label">Score</span><span class="stat-value" style="color:${{info.score>=70?'var(--green)':info.score>=50?'var(--amber)':'var(--red)'}}">${{info.score}}</span></div>
-    <div class="stat-item"><span class="stat-label">Setup</span><span class="stat-value">${{sigPill}}</span></div>
-    <div class="stat-item"><span class="stat-label">Trend</span><span class="stat-value">${{trendPill}}</span></div>
-    <div class="stat-item"><span class="stat-label">Pullback</span><span class="stat-value">${{pullPill}}</span></div>
-    <div class="stat-item"><span class="stat-label">DD 20d</span><span class="stat-value" style="color:var(--cyan)">${{info.dd20h.toFixed(1)}}%</span></div>
-    <div class="stat-item"><span class="stat-label">RSI</span><span class="stat-value" style="color:${{info.rsi<35?'var(--cyan)':info.rsi>70?'var(--red)':'var(--green)'}}">${{info.rsi.toFixed(0)}}</span></div>
-    <div class="stat-item"><span class="stat-label">1Y Ret</span><span class="stat-value" style="color:${{info.ret1y>0?'var(--green)':'var(--red)'}}">${{info.ret1y===null?'—':(info.ret1y>0?'+':'')+info.ret1y.toFixed(0)+'%'}}</span></div>
-    <div class="stat-item"><span class="stat-label">Max DD 1y</span><span class="stat-value" style="color:${{info.mdd1y>-20?'var(--green)':info.mdd1y>-35?'var(--amber)':'var(--red)'}}">${{info.mdd1y.toFixed(0)}}%</span></div>
-    <div class="stat-item"><span class="stat-label">200MA slope</span><span class="stat-value" style="color:${{info.slope200>0?'var(--green)':'var(--red)'}}">${{(info.slope200>0?'+':'')+info.slope200.toFixed(1)}}%</span></div>
-    <div class="stat-item"><span class="stat-label">ATR%</span><span class="stat-value">${{info.atrPct.toFixed(1)}}%</span></div>
-    <div class="stat-item"><span class="stat-label">IV</span><span class="stat-value" style="color:${{info.iv===null?'var(--text-dim)':info.iv<30?'var(--green)':info.iv>60?'var(--red)':'var(--text)'}}">${{info.iv===null?'—':info.iv.toFixed(0)+'%'}}</span></div>
-    <div class="stat-item"><span class="stat-label">Earnings</span><span class="stat-value" style="color:${{info.earningsDte===null||info.earningsDte===undefined?'var(--text-dim)':info.earningsDte<=14?'var(--red)':info.earningsDte<=30?'var(--amber)':'var(--green)'}}" title="${{info.earningsDate||'no date'}}">${{info.earningsDte===null||info.earningsDte===undefined?'—':(info.earningsDte<=14?'⚠ ':'')+info.earningsDte+'d'}}</span></div>
-    <div class="stat-item"><span class="stat-label">vs NDX (60d)</span><span class="stat-value" style="color:${{info.relStr>0?'var(--green)':'var(--red)'}}">${{(info.relStr>0?'+':'')+info.relStr.toFixed(1)}}%</span></div>
-  `;
-
-  // Trade suggestion panel — with earnings warning if relevant
-  const ernWarn = (info.earningsDte !== null && info.earningsDte !== undefined && info.earningsDte <= 14)
-    ? `<div class="trade-chip" style="border-color:var(--red);background:var(--red-dim);"><div class="t-label" style="color:var(--red);">⚠ EARNINGS RISK</div><div class="t-value" style="color:var(--red);font-size:11px;">${{info.earningsDte}}d to earnings (${{info.earningsDate}}) — LEAPS will take an IV crush hit regardless of direction</div></div>`
-    : '';
-  document.getElementById('tradePanel').innerHTML = `
-    ${{ernWarn}}
-    <div class="trade-chip"><div class="t-label">Conservative (ITM)</div><div class="t-value" style="color:var(--green)">$${{info.consStrike}} call</div></div>
-    <div class="trade-chip"><div class="t-label">Aggressive (OTM)</div><div class="t-value" style="color:var(--cyan)">$${{info.aggStrike}} call</div></div>
-    <div class="trade-chip"><div class="t-label">Suggested DTE</div><div class="t-value">${{info.dte}}d (90–180)</div></div>
-    <div style="font-size:10px;color:var(--text-dim);font-style:italic;">Strike suggestions only — pick actual delta/expiry on your broker</div>
-  `;
-
-  // Backtest panel
-  if (info.btN !== null && info.btN > 0) {{
-    const h = (horizon, w, a) => {{
-      const wc = w>=70?'var(--green)':w>=50?'var(--amber)':'var(--red)';
-      const ac = a>=5?'var(--green)':a>=0?'var(--amber)':'var(--red)';
-      return `<div class="bt-horizon"><span class="h-label">${{horizon}}</span><span style="color:${{wc}}">${{w===null?'—':w.toFixed(0)+'%'}} win</span><span style="color:${{ac}}">${{a===null?'—':(a>0?'+':'')+a.toFixed(1)+'%'}} avg</span></div>`;
-    }};
-    document.getElementById('btPanel').innerHTML = `
-      <div style="display:flex;align-items:center;gap:4px;"><span style="font-size:9px;color:var(--text-dim);text-transform:uppercase;">Backtest</span><span style="font-size:10px;color:var(--text)">${{info.btN}} hist. signals</span></div>
-      ${{h('45d', info.btWin45, info.btAvg45)}}
-      ${{h('90d', info.btWin90, info.btAvg90)}}
-      ${{h('180d', info.btWin180, info.btAvg180)}}
-      ${{info.btPf90!==null?`<div class="bt-horizon"><span class="h-label">PF 90d</span><span style="color:${{info.btPf90>=1.5?'var(--green)':info.btPf90>=1?'var(--amber)':'var(--red)'}}">${{info.btPf90===Infinity||info.btPf90>99?'∞':info.btPf90.toFixed(2)}}</span></div>`:''}}
-    `;
-  }} else {{
-    document.getElementById('btPanel').innerHTML = `<div style="font-size:10px;color:var(--text-dim);">No backtest data (insufficient history or disabled)</div>`;
-  }}
-
-  const rect=canvas.parentElement.getBoundingClientRect();
-  const dpr=window.devicePixelRatio||1;
-  canvas.width=rect.width*dpr; canvas.height=rect.height*dpr;
-  canvas.style.width=rect.width+'px'; canvas.style.height=rect.height+'px';
-  const ctx=canvas.getContext('2d'); ctx.scale(dpr,dpr);
-  const W=rect.width, H=rect.height;
-  ctx.clearRect(0,0,W,H);
-  const ml=60,mr=20,mt=20,mb=30,cw=W-ml-mr,ch=H-mt-mb,n=d.close.length;
-  let ap=[...d.high,...d.low];
-  if(layers.ma){{ d.ma50.forEach(v=>{{if(v!==null)ap.push(v);}}); d.ma200.forEach(v=>{{if(v!==null)ap.push(v);}}); }}
-  if(layers.ichimoku){{ d.senkou_a.forEach(v=>{{if(v!==null)ap.push(v);}}); d.senkou_b.forEach(v=>{{if(v!==null)ap.push(v);}}); }}
-  ap=ap.filter(v=>v!==null&&!isNaN(v));
-  let pMin=Math.min(...ap)*0.98, pMax=Math.max(...ap)*1.02;
-  const xS=i=>ml+(i/(n-1))*cw, yS=v=>mt+ch-((v-pMin)/(pMax-pMin))*ch;
-
-  // gridlines + y-axis labels
-  ctx.strokeStyle='#1a1a26'; ctx.lineWidth=1;
-  for(let i=0;i<=5;i++){{
-    const y=mt+(ch/5)*i;
-    ctx.beginPath();ctx.moveTo(ml,y);ctx.lineTo(W-mr,y);ctx.stroke();
-    ctx.fillStyle='#4a4a5e';ctx.font='10px JetBrains Mono';ctx.textAlign='right';
-    ctx.fillText('$'+(pMax-(pMax-pMin)*(i/5)).toFixed(2),ml-8,y+3);
-  }}
-  ctx.fillStyle='#4a4a5e';ctx.textAlign='center';
-  const ds=Math.floor(n/6); for(let i=0;i<n;i+=ds)ctx.fillText(d.dates[i].slice(2),xS(i),H-8);
-
-  // volume
-  if(layers.volume){{
-    const mx=Math.max(...d.volume),vh=ch*0.15;
-    for(let i=0;i<n;i++){{
-      const x=xS(i),bw=Math.max(1,cw/n*0.6),bh=(d.volume[i]/mx)*vh;
-      ctx.fillStyle=d.close[i]>=d.open[i]?'rgba(0,230,118,0.15)':'rgba(255,82,82,0.15)';
-      ctx.fillRect(x-bw/2,mt+ch-bh,bw,bh);
-    }}
-  }}
-
-  // ichimoku
-  if(layers.ichimoku){{
-    for(let i=1;i<n;i++){{
-      const sa=d.senkou_a[i],sb=d.senkou_b[i],sap=d.senkou_a[i-1],sbp=d.senkou_b[i-1];
-      if(sa===null||sb===null||sap===null||sbp===null)continue;
-      ctx.fillStyle=sa>=sb?'rgba(0,230,118,0.06)':'rgba(255,82,82,0.06)';
-      ctx.beginPath();ctx.moveTo(xS(i-1),yS(sap));ctx.lineTo(xS(i),yS(sa));ctx.lineTo(xS(i),yS(sb));ctx.lineTo(xS(i-1),yS(sbp));ctx.closePath();ctx.fill();
-    }}
-    const dL=(arr,clr)=>{{
-      ctx.strokeStyle=clr;ctx.lineWidth=1;ctx.beginPath();let s=false;
-      for(let i=0;i<n;i++){{if(arr[i]===null){{s=false;continue;}}if(!s){{ctx.moveTo(xS(i),yS(arr[i]));s=true;}}else ctx.lineTo(xS(i),yS(arr[i]));}}
-      ctx.stroke();
-    }};
-    dL(d.senkou_a,'rgba(0,230,118,0.35)');dL(d.senkou_b,'rgba(255,82,82,0.35)');
-  }}
-
-  // fib
-  if(layers.fib){{
-    const fc={{'0.236':'#ffab4066','0.382':'#ffab4088','0.5':'#ffab40aa','0.618':'#ffab40cc','0.786':'#ffab4088'}};
-    Object.entries(d.fib_levels).forEach(([l,v])=>{{
-      if(l.includes('High')||l.includes('Low'))return;
-      const y=yS(v);if(y<mt||y>mt+ch)return;
-      ctx.strokeStyle=fc[l]||'#ffab4066';ctx.lineWidth=1;ctx.setLineDash([4,4]);
-      ctx.beginPath();ctx.moveTo(ml,y);ctx.lineTo(W-mr,y);ctx.stroke();ctx.setLineDash([]);
-      ctx.fillStyle='#ffab40';ctx.font='9px JetBrains Mono';ctx.textAlign='right';
-      ctx.fillText(l+' $'+v.toFixed(2),W-mr,y-3);
-    }});
-  }}
-
-  // MAs (50 and 200)
-  if(layers.ma){{
-    [[d.ma50,'rgba(179,136,255,0.8)',1.5],[d.ma200,'rgba(68,138,255,0.8)',2]].forEach(([arr,clr,lw])=>{{
-      ctx.strokeStyle=clr;ctx.lineWidth=lw;ctx.setLineDash([]);ctx.beginPath();let s=false;
-      for(let i=0;i<n;i++){{if(arr[i]===null){{s=false;continue;}}if(!s){{ctx.moveTo(xS(i),yS(arr[i]));s=true;}}else ctx.lineTo(xS(i),yS(arr[i]));}}
-      ctx.stroke();
-    }});
-  }}
-
-  // candles
-  const cW=Math.max(1,Math.min(6,cw/n*0.7));
-  for(let i=0;i<n;i++){{
-    const x=xS(i),o=d.open[i],h=d.high[i],l=d.low[i],c=d.close[i],bull=c>=o;
-    ctx.strokeStyle=bull?'#00e676':'#ff5252';ctx.lineWidth=1;
-    ctx.beginPath();ctx.moveTo(x,yS(h));ctx.lineTo(x,yS(l));ctx.stroke();
-    const tp=yS(Math.max(o,c)),bt=yS(Math.min(o,c)),bH=Math.max(1,bt-tp);
-    if(bull){{ctx.fillStyle='#0a0a0f';ctx.fillRect(x-cW/2,tp,cW,bH);ctx.strokeRect(x-cW/2,tp,cW,bH);}}
-    else{{ctx.fillStyle='#ff5252';ctx.fillRect(x-cW/2,tp,cW,bH);}}
-  }}
-
-  // backtest signal markers (upward triangles below price)
-  if(layers.signals && d.signals){{
-    d.signals.forEach(sig=>{{
-      const di = d.dates.indexOf(sig.date);
-      if(di<0)return;
-      const x = xS(di);
-      const y = yS(sig.price) + 14;
-      // color by 90d outcome
-      const ret90 = sig.ret_90d;
-      const col = ret90===null||ret90===undefined ? 'var(--cyan)' : ret90>=5 ? '#00e676' : ret90>=0 ? '#ffab40' : '#ff5252';
-      ctx.fillStyle = col;
-      ctx.strokeStyle = col;
-      ctx.beginPath();
-      ctx.moveTo(x, y-6);
-      ctx.lineTo(x-5, y+2);
-      ctx.lineTo(x+5, y+2);
-      ctx.closePath();
-      ctx.fill();
-    }});
-  }}
-
-  // last price line
-  const lp=d.close[n-1];
-  ctx.strokeStyle='rgba(255,255,255,0.3)';ctx.lineWidth=1;ctx.setLineDash([2,3]);
-  ctx.beginPath();ctx.moveTo(ml,yS(lp));ctx.lineTo(W-mr,yS(lp));ctx.stroke();ctx.setLineDash([]);
-}}
-
-document.addEventListener('keydown',e=>{{
-  if(e.target.tagName==='INPUT')return;
-  if(e.key==='ArrowDown'||e.key==='ArrowRight'){{e.preventDefault();nextTicker();}}
-  if(e.key==='ArrowUp'||e.key==='ArrowLeft'){{e.preventDefault();prevTicker();}}
-  if(e.key==='Enter'&&filteredData.length>0&&selectedIdx<0)selectTicker(filteredData[0].ticker,0);
-}});
-window.addEventListener('resize',()=>{{if(selectedTicker)drawChart(selectedTicker);}});
-
-renderTable();
-if(filteredData.length>0)selectTicker(filteredData[0].ticker,0);
-</script>
-</body>
-</html>"""
-    return html
+    return render_long_call_html(results, chart_data, ndx_snapshot)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

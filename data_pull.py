@@ -110,7 +110,8 @@ def _load_yaml(path):
     if isinstance(data, list):
         entries = data
     elif isinstance(data, dict):
-        entries = data.get("tickers") or data.get("watchlist") or data.get("symbols") or []
+        root = data.get("options_bag") if isinstance(data.get("options_bag"), dict) else data
+        entries = root.get("tickers") or root.get("watchlist") or root.get("symbols") or []
     else:
         entries = []
     for entry in entries:
