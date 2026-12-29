@@ -4,18 +4,22 @@ import io
 import json
 import os
 import re
+import tempfile
 import unittest
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 
+from cache_utils import usable_expirations
 from put_scanner import (
     classify_iv_elevation,
     compute_entry_timing,
     compute_iv_rank,
     compute_trend,
     fetch_and_analyze,
+    fetch_wheel_options,
     generate_html,
     load_watchlist,
     put_sell_score,
@@ -39,25 +43,60 @@ def make_price_history(start=100.0, end=130.0, n=120, last_move=-1.0):
 
 class WatchlistTests(unittest.TestCase):
     def test_loads_options_bag_yaml_and_bucket_overrides(self):
-        path = os.path.join(os.path.dirname(__file__), "watchlist.yaml")
-        items = load_watchlist(path)
-        self.assertGreaterEqual(len(items), 20)
-        by_sym = {x["symbol"]: x for x in items}
-
-        self.assertEqual(by_sym["AAPL"]["risk_bucket"], "blue_chip")
-        self.assertEqual((by_sym["AAPL"]["delta_min"], by_sym["AAPL"]["delta_max"]), (0.20, 0.30))
+        yaml_text = """
+options_bag:
+  buckets:
+    blue_chip: {target_delta: 0.20-0.30, dte: 30-45}
+  tickers:
+    - {ticker: AAPL, risk_bucket: blue_chip}
+    - {ticker: TSLA, risk_bucket: blue_chip, note: "Lower delta (0.15-0.20)"}
+    - {ticker: SOFI, risk_bucket: medium_risk}
+    - {ticker: HOOD, risk_bucket: high_risk}
+    - {ticker: PURR, risk_bucket: very_high_risk}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "watchlist.yaml")
+            with open(path, "w") as handle:
+                handle.write(yaml_text)
+            by_sym = {x["symbol"]: x for x in load_watchlist(path)}
+        bands = {s: (x["bucket_label"], x["delta_min"], x["delta_max"]) for s, x in by_sym.items()}
+        self.assertEqual(bands, {
+            "AAPL": ("Blue Chip", 0.20, 0.30),
+            "TSLA": ("Blue Chip", 0.15, 0.20),  # the note overrides the bucket
+            "SOFI": ("Medium Risk", 0.15, 0.20),
+            "HOOD": ("High Risk", 0.10, 0.15),
+            "PURR": ("Very High Risk", 0.05, 0.10),
+        })
         self.assertEqual((by_sym["AAPL"]["dte_min"], by_sym["AAPL"]["dte_max"]), (30, 45))
 
-        # TSLA note override lowers delta band even inside blue_chip
-        self.assertEqual(by_sym["TSLA"]["risk_bucket"], "blue_chip")
-        self.assertEqual((by_sym["TSLA"]["delta_min"], by_sym["TSLA"]["delta_max"]), (0.15, 0.20))
 
-        self.assertEqual(by_sym["HOOD"]["risk_bucket"], "medium_risk")
-        self.assertEqual((by_sym["HOOD"]["delta_min"], by_sym["HOOD"]["delta_max"]), (0.15, 0.20))
-        self.assertIn("SPCX", by_sym)
-        self.assertIn("ANT", by_sym)
-        self.assertIn("CELH", by_sym)
-        self.assertEqual(by_sym["CELH"]["risk_bucket"], "medium_risk")
+class WheelPutTests(unittest.TestCase):
+    @staticmethod
+    def chain(strikes, bid=1.0):
+        return {side: pd.DataFrame({
+            "strike": [float(s) for s in strikes], "bid": bid, "ask": 1.2, "lastPrice": 1.1,
+            "impliedVolatility": 0.6, "openInterest": 10, "volume": 5}) for side in ("calls", "puts")}
+
+    def fetch(self, near, far):
+        days = [(datetime.now() + timedelta(days=d)).strftime("%Y-%m-%d") for d in (38, 52)]
+        data = {"spot": 100.0, "expirations": days, "chains": dict(zip(days, (near, far)))}
+        with patch("put_scanner.load_options", return_value=data):
+            return days, fetch_wheel_options("X", 0.10, 0.15, cache_dir="cache")
+
+    def test_moves_to_next_expiry_instead_of_a_riskier_strike(self):
+        days, out = self.fetch(self.chain([95, 100, 110]), self.chain(range(60, 111)))
+        self.assertEqual(out["expiry"], days[1])
+        self.assertTrue(0.10 <= abs(out["delta"]) <= 0.15)
+
+    def test_never_offers_a_put_above_the_delta_limit(self):
+        _, out = self.fetch(self.chain([95, 100, 110]), self.chain([95, 100, 110]))
+        self.assertIsNone(out["strike"])
+        self.assertEqual(out["atm_iv"], 60.0)
+
+    def test_sparse_expiry_is_skipped(self):
+        data = {"spot": 100.0, "expirations": ["a", "b"],
+                "chains": {"a": self.chain([110]), "b": self.chain([90, 95, 100])}}
+        self.assertEqual(usable_expirations(data), ["b"])
 
 
 class TrendAndEntryTests(unittest.TestCase):

@@ -43,7 +43,7 @@ import pandas as pd
 import yfinance as yf
 
 from cache_utils import load_price, load_options, load_earnings, latest_cache_dir
-from scanner_v3_ui import build_lwc_data, render_straddle_html
+from scanner_v3_ui import bucket_key, bucket_label, build_lwc_data, render_straddle_html
 
 try:
     import yaml
@@ -847,8 +847,8 @@ def fetch_and_analyze(watchlist_items, period="9mo", skip_iv=False,
 
             row = {
                 "ticker": ticker, "sector": sector, "notes": notes,
-                "risk_bucket": (item.get("risk_bucket") or "blue_chip").strip().lower(),
-                "bucket_label": "Medium Risk" if (item.get("risk_bucket") or "").strip().lower() == "medium_risk" else "Blue Chip",
+                "risk_bucket": bucket_key(item),
+                "bucket_label": bucket_label(bucket_key(item)),
                 "day_change_pct": round(((price / float(close.iloc[-2])) - 1.0) * 100.0, 2) if len(close) >= 2 and float(close.iloc[-2]) > 0 else None,
                 "price": price, "RSI_14": rsi_val,
                 "adx": round(adx_val, 1),

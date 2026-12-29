@@ -3,7 +3,7 @@
 PUT SELLING SCANNER v3 — Cash-Secured Puts / Wheel
 --------------------------------------------------
 Focused scanner for a clean CSP / wheel universe:
-  - Bucket-aware 30-45 DTE put selection (blue_chip 0.20-0.30Δ, medium_risk 0.15-0.20Δ)
+  - Bucket-aware 30-45 DTE put selection (blue chip 0.20-0.30Δ down to very high risk 0.05-0.10Δ)
   - Transparent 0-100 score: Trend (Up/Flat) + Red-Day Entry + Ticker-Relative IV + Yield
   - Explicit Risk Factor (LOW / MED / HIGH) combining bucket, realized vol, earnings, trend
   - Clean dark dashboard with TradingView Lightweight Charts + target put strike overlay
@@ -28,6 +28,9 @@ import pandas as pd
 import yfinance as yf
 
 from cache_utils import CACHE_ROOT, load_earnings, load_options, load_price, latest_cache_dir
+from scanner_v3_ui import (
+    BUCKET_JS, TA_CSS, TA_JS, TA_PILLS, bucket_chips, bucket_label, compute_overlays,
+)
 
 try:
     import yaml
@@ -37,23 +40,16 @@ except ImportError:
 
 
 # ── DEFAULT STRATEGY BUCKETS ────────────────────────────────────────────────
+# Riskier buckets get a smaller share of the bag and strikes further from the price.
 DEFAULT_BUCKETS = {
-    "blue_chip": {
-        "label": "Blue Chip",
-        "target_allocation_pct": "75-80",
-        "delta_min": 0.20,
-        "delta_max": 0.30,
-        "dte_min": 30,
-        "dte_max": 45,
-    },
-    "medium_risk": {
-        "label": "Medium Risk",
-        "target_allocation_pct": "20-25",
-        "delta_min": 0.15,
-        "delta_max": 0.20,
-        "dte_min": 30,
-        "dte_max": 45,
-    },
+    key: {"label": bucket_label(key), "target_allocation_pct": share,
+          "delta_min": low, "delta_max": high, "dte_min": 30, "dte_max": 45}
+    for key, share, low, high in (
+        ("blue_chip", "75-80", 0.20, 0.30),
+        ("medium_risk", "12-15", 0.15, 0.20),
+        ("high_risk", "5-7", 0.10, 0.15),
+        ("very_high_risk", "0-3", 0.05, 0.10),
+    )
 }
 
 DEFAULT_WATCHLIST = [
@@ -212,7 +208,7 @@ def _load_yaml(path):
                 d_min, d_max = _parse_range(bval.get("target_delta"), base["delta_min"], base["delta_max"])
                 dte_min, dte_max = _parse_range(bval.get("dte"), base["dte_min"], base["dte_max"])
                 buckets[key] = {
-                    "label": key.replace("_", " ").title(),
+                    "label": bucket_label(key),
                     "target_allocation_pct": str(bval.get("target_allocation_pct", base.get("target_allocation_pct", ""))),
                     "delta_min": d_min,
                     "delta_max": d_max,
@@ -560,8 +556,26 @@ def _find_wheel_expiry(expirations, dte_min=30, dte_max=45, min_days=14):
     return None, None
 
 
-def _pick_put_contract(puts, spot, dte, delta_min, delta_max, atm_iv=None):
-    """Select the OTM put closest to midpoint of [delta_min, delta_max] and compute yields."""
+def _wheel_expiries(expirations, dte_min, dte_max):
+    """Expiries to try, best first: inside the window, then up to 20 days either side."""
+    today = datetime.now().date()
+    target = (dte_min + dte_max) / 2.0
+    ranked = []
+    for exp_str in expirations:
+        try:
+            dte = (datetime.strptime(exp_str, "%Y-%m-%d").date() - today).days
+        except ValueError:
+            continue
+        if max(14, dte_min - 20) <= dte <= dte_max + 20:
+            ranked.append((not dte_min <= dte <= dte_max, abs(dte - target), exp_str, dte))
+    return [(exp_str, dte) for _, _, exp_str, dte in sorted(ranked)]
+
+
+def _pick_put_contract(puts, spot, dte, delta_min, delta_max, atm_iv=None, strict=False):
+    """Select the OTM put closest to midpoint of [delta_min, delta_max] and compute yields.
+
+    With strict, return None unless a put inside the delta band has a live bid.
+    """
     if puts is None or puts.empty or dte <= 0 or spot <= 0:
         return None
     df = puts.copy()
@@ -591,6 +605,11 @@ def _pick_put_contract(puts, spot, dte, delta_min, delta_max, atm_iv=None):
 
     target_delta = (delta_min + delta_max) / 2.0
     in_band = otm[(otm["delta"].abs() >= delta_min) & (otm["delta"].abs() <= delta_max)].copy()
+    if strict:
+        in_band = in_band[(in_band["strike"] < spot)
+                          & (pd.to_numeric(in_band["bid"], errors="coerce") > 0)].copy()
+        if in_band.empty:
+            return None
     if not in_band.empty:
         pool = in_band
     else:
@@ -666,35 +685,46 @@ def fetch_wheel_options(ticker_str, delta_min=0.20, delta_max=0.30,
             return None
         spot = float(spot)
 
-        trade_exp, dte = _find_wheel_expiry(expirations, dte_min=dte_min, dte_max=dte_max)
-        if trade_exp is None or dte is None or dte <= 0:
-            return None
+        def load_puts(expiry):
+            """(cleaned puts, at-the-money IV) for one expiry."""
+            if cache_dir:
+                puts = (opts["chains"].get(expiry) or {}).get("puts")
+            else:
+                puts = t.option_chain(expiry).puts
+            if puts is None or puts.empty:
+                return None, None
+            puts = puts.copy()
+            puts["strike"] = pd.to_numeric(puts["strike"], errors="coerce")
+            puts["iv_dec"] = pd.to_numeric(puts["impliedVolatility"], errors="coerce").fillna(0.0)
+            puts = puts.dropna(subset=["strike"])
+            if puts.empty:
+                return None, None
+            atm = float(puts.loc[(puts["strike"] - spot).abs().idxmin(), "iv_dec"]) * 100.0
+            return puts, round(atm, 1) if atm >= 5.0 else None
 
-        if cache_dir:
-            chain_data = opts["chains"].get(trade_exp)
-            if not chain_data:
-                return None
-            puts = chain_data["puts"]
+        # Move to a neighbouring expiry rather than sell a riskier strike.
+        first = None
+        for trade_exp, dte in _wheel_expiries(expirations, dte_min, dte_max):
+            puts_clean, atm_iv = load_puts(trade_exp)
+            if puts_clean is None:
+                continue
+            first = first or (trade_exp, dte, puts_clean, atm_iv)
+            wheel_put = _pick_put_contract(
+                puts_clean, spot, dte, delta_min, delta_max, atm_iv=atm_iv, strict=True)
+            if wheel_put:
+                break
         else:
-            puts = t.option_chain(trade_exp).puts
-
-        if puts is None or puts.empty:
-            return None
-
-        puts_clean = puts.copy()
-        puts_clean["strike"] = pd.to_numeric(puts_clean["strike"], errors="coerce")
-        puts_clean["iv_dec"] = pd.to_numeric(puts_clean["impliedVolatility"], errors="coerce").fillna(0.0)
-        puts_clean = puts_clean.dropna(subset=["strike"])
-        if puts_clean.empty:
-            return None
-
-        atm_row = puts_clean.loc[(puts_clean["strike"] - spot).abs().idxmin()]
-        atm_iv_raw = float(atm_row["iv_dec"]) * 100.0
-        atm_iv = round(atm_iv_raw, 1) if atm_iv_raw >= 5.0 else None
-
-        wheel_put = _pick_put_contract(puts_clean, spot, dte, delta_min, delta_max, atm_iv=atm_iv)
-        if wheel_put is None:
-            return None
+            if first is None:
+                return None
+            # No live bid in the band (for example, market closed): keep the
+            # nearest expiry, but never a put above the bucket's delta limit.
+            trade_exp, dte, puts_clean, atm_iv = first
+            wheel_put = _pick_put_contract(puts_clean, spot, dte, delta_min, delta_max, atm_iv=atm_iv)
+            if wheel_put is None or wheel_put["strike"] >= spot or abs(wheel_put["delta"]) > delta_max:
+                wheel_put = dict.fromkeys(
+                    ("strike", "mid", "bid", "ask", "delta", "otm_pct",
+                     "yield_pct", "yield_month", "yield_annual", "oi", "volume"))
+                wheel_put["dte"] = dte
         wheel_put["atm_iv"] = atm_iv
         wheel_put["expiry"] = trade_exp
 
@@ -1035,11 +1065,12 @@ def fetch_and_analyze(watchlist_items, period="1y", skip_iv=False,
                 "ma20": ma20_pts,
                 "ma50": ma50_pts,
                 "ma200": ma200_pts,
+                **compute_overlays(df),
             }
 
             iv_s = f"IV:{iv:.0f}%(IVR:{iv_rank})" if iv is not None and iv_rank is not None else "IV:—"
             y_s = f"30dΔ30:{p30['yield_month']:.1f}%/mo" if p30 and p30.get("yield_month") is not None else ""
-            b_short = "Blue" if item["risk_bucket"] == "blue_chip" else "Med "
+            b_short = bucket_label(item["risk_bucket"])
             print(f"OK  score:{score:2d}  {b_short}  {trend['trend_state']:<4}  {entry['entry_setup']:<14}  {iv_s:<16} {y_s}")
 
         except Exception as e:
@@ -1059,8 +1090,6 @@ def generate_html(results, chart_data):
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     n_total = len(results)
-    n_blue = sum(1 for r in results if r["risk_bucket"] == "blue_chip")
-    n_med = sum(1 for r in results if r["risk_bucket"] == "medium_risk")
     n_actionable = sum(1 for r in results if r["score"] >= 70 and r["is_red_day"] and r["trend_state"] in ("UP", "FLAT"))
 
     html = f"""<!DOCTYPE html>
@@ -1365,18 +1394,16 @@ def generate_html(results, chart_data):
     .layout {{ grid-template-columns: 500px 1fr; }}
     .cards-strip {{ grid-template-columns: 1fr 1fr; }}
   }}
-</style>
+{TA_CSS}</style>
 </head>
 <body>
 
 <div class="header">
   <div class="header-left">
     <div class="brand">CSP <span>WHEEL</span> SCANNER</div>
-    <div class="strategy-tag">30–45 DTE &middot; Blue Chip 0.20–0.30&Delta; &middot; Med Risk 0.15–0.20&Delta;</div>
+    <div class="strategy-tag">30–45 DTE &middot; Lower &Delta; for riskier buckets</div>
     <div class="summary-pills">
       <div class="sum-pill hot">Actionable Red: <strong>{n_actionable}</strong></div>
-      <div class="sum-pill">Blue Chip: <strong>{n_blue}</strong></div>
-      <div class="sum-pill">Med Risk: <strong>{n_med}</strong></div>
     </div>
   </div>
   <div class="header-meta mono">{generated_at} &middot; {n_total} tickers</div>
@@ -1388,9 +1415,7 @@ def generate_html(results, chart_data):
     <div class="filter-bar">
       <input class="search-input" type="text" id="searchInput" placeholder="Search...">
       <div class="sep"></div>
-      <button class="chip active" id="bAll" onclick="setBucket('all')">All</button>
-      <button class="chip" id="bBlue" onclick="setBucket('blue_chip')">Blue Chip</button>
-      <button class="chip" id="bMed" onclick="setBucket('medium_risk')">Med Risk</button>
+      {bucket_chips(results)}
       <div class="sep"></div>
       <button class="chip" id="fRed" onclick="toggleFilter('red')" title="Red day (close < prior close)">Red Day</button>
       <button class="chip" id="fTrend" onclick="toggleFilter('upflat')" title="UP or FLAT trend">Up / Flat</button>
@@ -1449,7 +1474,7 @@ def generate_html(results, chart_data):
         <button class="tf-btn" data-tf="260" onclick="setRange(260)">1Y</button>
       </div>
       <div class="layer-group">
-        <div class="layer-pill" data-l="ma20" onclick="toggleLayer('ma20')"><span class="swatch" style="background:#60a5fa;"></span>20 MA</div>
+{TA_PILLS}        <div class="layer-pill" data-l="ma20" onclick="toggleLayer('ma20')"><span class="swatch" style="background:#60a5fa;"></span>20 MA</div>
         <div class="layer-pill" data-l="ma50" onclick="toggleLayer('ma50')"><span class="swatch" style="background:#f59e0b;"></span>50 MA</div>
         <div class="layer-pill" data-l="ma200" onclick="toggleLayer('ma200')"><span class="swatch" style="background:#a78bfa;"></span>200 MA</div>
         <div class="layer-pill" data-l="strike" onclick="toggleLayer('strike')"><span class="swatch" style="background:#34d399;"></span>Put Strike</div>
@@ -1475,21 +1500,14 @@ let filteredData = [...tableData];
 let selectedTicker = null;
 let selectedIdx = -1;
 let currentRangeBars = 130;
-let layers = {{ ma20: true, ma50: true, ma200: true, strike: true }};
+let layers = {{ ma20: true, ma50: true, ma200: true, strike: true, ichimoku: true, fib: true, rsi: true }};
 
 let tvChart = null;
 let candleSeries = null, volSeries = null;
 let ma20Series = null, ma50Series = null, ma200Series = null;
 let strikeLine = null;
 
-function setBucket(b) {{
-  bucketFilter = b;
-  document.getElementById('bAll').classList.toggle('active', b === 'all');
-  document.getElementById('bBlue').classList.toggle('active', b === 'blue_chip');
-  document.getElementById('bMed').classList.toggle('active', b === 'medium_risk');
-  renderTable();
-}}
-
+{BUCKET_JS}
 function toggleFilter(name) {{
   activeFilters.has(name) ? activeFilters.delete(name) : activeFilters.add(name);
   document.getElementById('fRed').classList.toggle('active-green', activeFilters.has('red'));
@@ -1521,6 +1539,7 @@ function getFiltered() {{
   data.sort((a, b) => {{
     let av = sortCol === 'trend_state' ? (trendRank[a.trend_state] || 0) : a[sortCol];
     let bv = sortCol === 'trend_state' ? (trendRank[b.trend_state] || 0) : b[sortCol];
+    if (sortCol === 'risk_bucket') {{ av = bucketRank(a); bv = bucketRank(b); }}
     if (av === null || av === undefined) av = sortDir > 0 ? 999999 : -999999;
     if (bv === null || bv === undefined) bv = sortDir > 0 ? 999999 : -999999;
     return (av > bv ? 1 : av < bv ? -1 : 0) * sortDir;
@@ -1537,8 +1556,8 @@ function renderTable() {{
   const tbody = document.getElementById('tableBody');
   tbody.innerHTML = filteredData.map((r, i) => {{
     const sc = scoreColor(r.score);
-    const bCls = r.risk_bucket === 'blue_chip' ? 'b-blue' : 'b-purple';
-    const bTxt = r.risk_bucket === 'blue_chip' ? 'Blue Chip' : 'Med Risk';
+    const bCls = bucketClass(r);
+    const bTxt = bucketShort(r);
     const tCls = r.trend_state === 'UP' ? 'b-green' : r.trend_state === 'FLAT' ? 'b-blue' : 'b-red';
     const chgColor = r.day_change_pct === null ? 'var(--text-dim)' : r.day_change_pct < 0 ? 'var(--red-bright)' : 'var(--green-bright)';
     const chgTxt = r.day_change_pct === null ? '—' : (r.day_change_pct > 0 ? '+' : '') + r.day_change_pct.toFixed(2) + '%';
@@ -1619,6 +1638,7 @@ function stepTicker(delta) {{
   document.getElementById('row-' + filteredData[next].ticker)?.scrollIntoView({{ block: 'nearest' }});
 }}
 
+{TA_JS}
 function initChart() {{
   if (tvChart || typeof LightweightCharts === 'undefined') return;
   const el = document.getElementById('tvChart');
@@ -1680,7 +1700,7 @@ function renderDetail(ticker) {{
   document.getElementById('dTicker').textContent = r.ticker;
   const bEl = document.getElementById('dBucket');
   bEl.textContent = r.bucket_label + ' · ' + (r.sector || '');
-  bEl.className = 'badge ' + (r.risk_bucket === 'blue_chip' ? 'b-blue' : 'b-purple');
+  bEl.className = 'badge ' + bucketClass(r);
 
   document.getElementById('dPrice').textContent = '$' + r.price.toFixed(2);
   const chgEl = document.getElementById('dChg');
@@ -1749,7 +1769,7 @@ function renderDetail(ticker) {{
   `;
 
   // Card 3: Bucket & Volatility Profile
-  const bCls = r.risk_bucket === 'blue_chip' ? 'b-blue' : 'b-purple';
+  const bCls = bucketClass(r);
   const allocTxt = r.target_allocation_pct ? r.target_allocation_pct + '% bag' : '';
   document.getElementById('riskCard').innerHTML = `
     <div class="card-title"><span>Bucket &amp; Vol</span><span class="badge ${{bCls}}">${{r.bucket_label}}</span></div>
@@ -1770,6 +1790,7 @@ function renderDetail(ticker) {{
   if (!tvChart) return;
   candleSeries.setData(cd.candles);
   volSeries.setData(cd.volumes);
+  taRender(tvChart, candleSeries, volSeries, cd, layers);
   ma20Series.setData(layers.ma20 ? cd.ma20 : []);
   ma50Series.setData(layers.ma50 ? cd.ma50 : []);
   ma200Series.setData(layers.ma200 ? cd.ma200 : []);
@@ -1896,14 +1917,14 @@ def main():
     print(f"\n{'='*72}")
     print(f"  Dashboard: {args.output}  ({len(results)} tickers)")
     print(f"{'='*72}")
-    print(f"  {'TICKER':<7} {'BUCKET':<11} {'SCORE':>5} {'TREND':<5} {'DAY%':>7} {'IVR':>5} {'30dΔ30/mo':>10} {'WHEEL PUT':>14}")
+    print(f"  {'TICKER':<7} {'BUCKET':<14} {'SCORE':>5} {'TREND':<5} {'DAY%':>7} {'IVR':>5} {'30dΔ30/mo':>10} {'WHEEL PUT':>14}")
     print(f"  {'-'*70}")
     for r in results[:10]:
         chg = f"{r['day_change_pct']:+.1f}%" if r['day_change_pct'] is not None else "—"
         ivr = f"{r['iv_rank']}" if r['iv_rank'] is not None else "—"
         p30 = f"{r['p30_roc_month']:.2f}%/mo" if r['p30_roc_month'] is not None else "—"
         put = f"${r['opt_strike']:.0f} ({r['opt_yield_month']:.1f}%/m)" if r['opt_strike'] and r['opt_yield_month'] is not None else "—"
-        print(f"  {r['ticker']:<7} {r['bucket_label']:<11} {r['score']:>5} {r['trend_state']:<5} {chg:>7} {ivr:>5} {p30:>10} {put:>14}")
+        print(f"  {r['ticker']:<7} {r['bucket_label']:<14} {r['score']:>5} {r['trend_state']:<5} {chg:>7} {ivr:>5} {p30:>10} {put:>14}")
     print()
 
 

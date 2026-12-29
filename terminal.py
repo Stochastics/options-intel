@@ -108,11 +108,13 @@ class Handler(SimpleHTTPRequestHandler):
         url = urlsplit(self.path)
         if url.path == "/":
             return self.send((ROOT / "terminal_ui.html").read_text(), "text/html; charset=utf-8")
+        if url.path == "/chart_ta.js":
+            return self.send((ROOT / "chart_ta.js").read_text(), "text/javascript; charset=utf-8")
         routes = {
             "/status": status,
             "/api/overview": td.overview,
             "/api/positions": td.portfolio,
-            "/api/watchlist": lambda: {"tickers": td.watchlist()},
+            "/api/watchlist": lambda: {"tickers": td.watchlist_buckets(), "buckets": {k: v[0] for k, v in td.BUCKETS.items()}},
             "/api/ticker": lambda: td.ticker_view(parse_qs(url.query).get("s", [""])[0]),
         }
         if url.path in routes:

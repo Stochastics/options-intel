@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Strike Desk</title>
 <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+<script src="/chart_ta.js"></script>
 <style>
  html,body{margin:0;height:100%;background:#0b0f17;color:#d6deeb;font:13px ui-monospace,Menlo,monospace}
  body{display:flex;flex-direction:column}
@@ -18,7 +19,7 @@
  td:first-child,th:first-child{text-align:left} th{color:#8b98ad;font-weight:400}
  a{color:#7dd3fc;cursor:pointer} .good{color:#34d399} .bad{color:#f87171} .dim{color:#8b98ad}
  form{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px} form input{width:100px}
- #chart{height:320px}
+ #chart{height:460px;margin-top:8px}
 </style></head><body>
 <nav id="nav"><span class="brand">STRIKE DESK</span>
  <input id="search" list="symbols" placeholder="Ticker ⏎"><datalist id="symbols"></datalist>
@@ -82,13 +83,15 @@ const views={
   main.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>confirm('Remove this position?')&&act('/api/positions/delete',{id:+b.dataset.del}));
  },
  async watchlist(){
-  const d=await api('/api/watchlist');
-  main.innerHTML='<div class="grid">'+box('WATCHLIST ('+d.tickers.length+')',`<form id="add"><input name="ticker" placeholder="Ticker" required>
-    <select name="bucket"><option value="medium_risk">medium risk</option><option value="blue_chip">blue chip</option></select>
+  const d=await api('/api/watchlist'), list=Object.entries(d.tickers);
+  const options=on=>Object.entries(d.buckets).map(([k,v])=>`<option value="${k}"${k===on?' selected':''}>${esc(v)}</option>`).join('');
+  main.innerHTML='<div class="grid">'+box('WATCHLIST ('+list.length+')',`<form id="add"><input name="ticker" placeholder="Ticker" required>
+    <select name="bucket">${options('medium_risk')}</select>
     <input name="sector" placeholder="Sector" style="width:200px"><button>Add ticker</button></form>
-    <p class="dim">New tickers get data at the next refresh.</p>`
-    +table(['Ticker',''],d.tickers.map(t=>[link(t),`<button data-rm="${esc(t)}">Remove</button>`]),'Empty.'),'wide')+'</div>';
+    <p class="dim">New tickers and bucket changes show up at the next refresh.</p>`
+    +table(['Ticker','Risk bucket',''],list.map(([t,b])=>[link(t),`<select data-bk="${esc(t)}">${options(b)}</select>`,`<button data-rm="${esc(t)}">Remove</button>`]),'Empty.'),'wide')+'</div>';
   $('add').onsubmit=e=>{e.preventDefault();act('/api/watchlist',{action:'add',...Object.fromEntries(new FormData(e.target))})};
+  main.querySelectorAll('[data-bk]').forEach(x=>x.onchange=()=>act('/api/watchlist',{action:'bucket',ticker:x.dataset.bk,bucket:x.value}));
   main.querySelectorAll('[data-rm]').forEach(b=>b.onclick=()=>confirm('Remove '+b.dataset.rm+' from the watchlist?')&&act('/api/watchlist',{action:'remove',ticker:b.dataset.rm}));
  },
  async ticker(symbol){
@@ -97,15 +100,25 @@ const views={
      ['Cash required',usd(w.opt_strike*100)],['Breakeven',usd(w.opt_strike-w.opt_mid,2)],['Return on cash',n(w.opt_mid/w.opt_strike*100)+'%'],
      ['Share of account',account?n(w.opt_strike*10000/account,1)+'%':'set account size on Positions']],''):'<div class="dim">No wheel put for this ticker.</div>';
   main.innerHTML='<div class="grid">'
-   +box(esc(d.ticker)+(d.on_watchlist?'':' (not on watchlist)'),'<div id="chart"></div>','wide')
+   +box(esc(d.ticker)+(d.on_watchlist?'':' (not on watchlist)'),'<div id="layers"></div><div id="chart"></div>','wide')
    +box('SCORES',table(['Screen','Score','Price'],Object.entries(s).map(([k,r])=>[names[k],r?r.score:'—',r?usd(r.price,2):'—']),'')
      +`<p>Next earnings: ${esc(d.earnings_date||'—')}<br>`+(d.flow?`Option volume ${esc(d.flow.session)}: ${n(d.flow.calls,0)} calls, ${n(d.flow.puts,0)} puts`:'No option volume data')+'</p>')
    +box('TRADE SIZE',size)
    +box('PUT CHAIN',table(['Strike','Expiry','Bid','Ask','IV','OI'],d.puts.map(p=>[p.strike,esc(p.expiry),n(p.bid),n(p.ask),n(p.iv,0)+'%',n(p.oi,0)]),'No chain available.'))
    +box('YOUR POSITIONS',positionTable(d.positions),'wide')+'</div>';
-  if(window.LightweightCharts&&d.candles.length){
-    const chart=LightweightCharts.createChart($('chart'),{autoSize:true,layout:{background:{color:'#0b0f17'},textColor:'#8b98ad'},grid:{vertLines:{color:'#172033'},horzLines:{color:'#172033'}}});
-    chart.addCandlestickSeries().setData(d.candles); chart.timeScale().fitContent();
+  taState=null;
+  if(window.LightweightCharts&&d.chart){
+    const cd=d.chart, chart=LightweightCharts.createChart($('chart'),{autoSize:true,layout:{background:{color:'#0b0f17'},textColor:'#8b98ad'},grid:{vertLines:{color:'#172033'},horzLines:{color:'#172033'}}});
+    const volume=chart.addHistogramSeries({priceFormat:{type:'volume'},priceScaleId:''}), candles=chart.addCandlestickSeries();
+    const lines=[['ma20','20 MA','#60a5fa'],['ma50','50 MA','#f59e0b'],['ma200','200 MA','#a78bfa']].map(([k,label,color])=>[k,label,color,chart.addLineSeries({color,lineWidth:1.5,priceLineVisible:false,lastValueVisible:false})]);
+    const layers={ma20:true,ma50:true,ma200:true,ichimoku:true,fib:true,rsi:true};
+    candles.setData(cd.candles); volume.setData(cd.volumes);
+    const paint=()=>{lines.forEach(([k,,,s])=>s.setData(layers[k]?cd[k]||[]:[]));taRender(chart,candles,volume,cd,layers)};
+    [...lines,['ichimoku','Ichimoku','#22d3ee'],['fib','Fibs','#fbbf24'],['rsi','RSI','#c084fc']].forEach(([k,label,color])=>{
+      const b=document.createElement('button');b.textContent=label;b.style.borderColor=color;b.style.marginRight='6px';
+      b.onclick=()=>{layers[k]=!layers[k];b.style.opacity=layers[k]?1:.4;paint()};$('layers').append(b);
+    });
+    paint(); chart.timeScale().setVisibleLogicalRange({from:cd.candles.length-130,to:cd.candles.length+4});
   } else $('chart').innerHTML='<div class="dim">No chart data.</div>';
  }
 };

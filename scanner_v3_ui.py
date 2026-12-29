@@ -6,8 +6,99 @@ Lightweight Charts 4.2.1 experience introduced in put_scanner.py v3.
 
 from datetime import datetime
 import json
+from pathlib import Path
 
 import numpy as np
+
+
+# key: (label, short label, badge class), from lowest to highest risk
+BUCKETS = {
+    "blue_chip": ("Blue Chip", "Blue Chip", "b-blue"),
+    "medium_risk": ("Medium Risk", "Med Risk", "b-purple"),
+    "high_risk": ("High Risk", "High Risk", "b-orange"),
+    "very_high_risk": ("Very High Risk", "V High Risk", "b-red"),
+}
+
+BUCKET_JS = "const BUCKETS = " + json.dumps(BUCKETS) + """;
+const bucketShort = r => (BUCKETS[r.risk_bucket] || [r.bucket_label, r.bucket_label])[1];
+const bucketClass = r => (BUCKETS[r.risk_bucket] || [])[2] || 'b-purple';
+const bucketRank = r => Object.keys(BUCKETS).indexOf(r.risk_bucket);
+function setBucket(b) {
+  bucketFilter = b;
+  document.querySelectorAll('[data-bucket]').forEach(c => c.classList.toggle('active', c.dataset.bucket === b));
+  renderTable();
+}
+"""
+
+
+def bucket_key(item):
+    return (item.get("risk_bucket") or "blue_chip").strip().lower()
+
+
+def bucket_label(key):
+    return BUCKETS[key][0] if key in BUCKETS else key.replace("_", " ").title()
+
+
+def bucket_chips(rows):
+    """Filter buttons with a count for each risk bucket."""
+    chips = ["""<button class="chip active" data-bucket="all" onclick="setBucket('all')">All</button>"""]
+    for key, (_, short, _) in BUCKETS.items():
+        count = sum(1 for r in rows if r["risk_bucket"] == key)
+        chips.append(f"""<button class="chip" data-bucket="{key}" onclick="setBucket('{key}')">{short} {count}</button>""")
+    return "\n      ".join(chips)
+
+
+TA_JS = (Path(__file__).resolve().parent / "chart_ta.js").read_text()
+
+TA_PILLS = """        <div class="layer-pill" data-l="ichimoku" onclick="toggleLayer('ichimoku')"><span class="swatch" style="background:#22d3ee;"></span>Ichimoku</div>
+        <div class="layer-pill" data-l="fib" onclick="toggleLayer('fib')"><span class="swatch" style="background:#fbbf24;"></span>Fibs</div>
+        <div class="layer-pill" data-l="rsi" onclick="toggleLayer('rsi')"><span class="swatch" style="background:#c084fc;"></span>RSI</div>
+"""
+
+# The chart sits directly under the ticker header and the panel scrolls, so
+# the setup cards can never push it out of reach in a small window.
+TA_CSS = """
+  .b-orange { background: rgba(251, 146, 60, 0.14); color: #fb923c; }
+  .detail-panel { overflow-y: auto; }
+  .detail-panel > * { flex-shrink: 0; }
+  .chart-toolbar { order: 1; flex-wrap: wrap; gap: 6px; }
+  .layer-group { flex-wrap: wrap; }
+  .chart-wrap { order: 2; flex: 1 0 420px; min-height: 420px; }
+  .cards-strip { order: 3; }
+  @media (max-width: 1000px) {
+    .layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: 38% 62%; }
+  }
+"""
+
+
+def compute_overlays(df, max_bars=260):
+    """Ichimoku, RSI and 60-bar Fibonacci levels for the charts."""
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    high, low, close = df["High"], df["Low"], df["Close"]
+    mid = lambda n: (high.rolling(n).max() + low.rolling(n).min()) / 2
+    tenkan, kijun = mid(9), mid(26)
+    if "RSI_14" in df:
+        rsi = df["RSI_14"]
+    else:
+        delta = close.diff()
+        gain = delta.where(delta > 0, 0.0)
+        loss = -delta.where(delta < 0, 0.0)
+        avg_gain = gain.ewm(com=13, min_periods=14).mean()
+        avg_loss = loss.ewm(com=13, min_periods=14).mean()
+        rs = avg_gain / avg_loss
+        rsi = 100 - (100 / (1 + rs))
+    lines = {"tenkan": tenkan, "kijun": kijun, "senkou_a": ((tenkan + kijun) / 2).shift(26),
+             "senkou_b": mid(52).shift(26), "rsi": rsi}
+    out = {
+        name: [{"time": ts.strftime("%Y-%m-%d"), "value": round(float(v), 2)}
+               for ts, v in series.tail(max_bars).items() if np.isfinite(v)]
+        for name, series in lines.items()
+    }
+    top, bottom = float(high.tail(60).max()), float(low.tail(60).min())
+    out["fibs"] = [{"label": str(r), "price": round(top - r * (top - bottom), 2)}
+                   for r in (0, 0.236, 0.382, 0.5, 0.618, 0.786, 1)
+                   ] if np.isfinite(top) and np.isfinite(bottom) else []
+    return out
 
 
 def safe_json(obj):
@@ -54,6 +145,7 @@ def build_lwc_data(df, max_bars=260, line_cols=None, markers=None):
 
     out = {"candles": candles, "volumes": volumes}
     out.update(lines)
+    out.update(compute_overlays(df, max_bars))
     if markers is not None:
         candle_dates = {c["time"] for c in candles}
         seen = set()
@@ -367,6 +459,7 @@ V3_CSS = """
     .cards-strip { grid-template-columns: 1fr 1fr; }
   }
 """
+V3_CSS += TA_CSS
 
 
 # ── BUTTERFLY v3 DASHBOARD ─────────────────────────────────────────────────
@@ -403,8 +496,6 @@ def render_butterfly_html(results, chart_data):
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
     n_total = len(table_rows)
     n_pin = sum(1 for r in table_rows if r["score"] >= 70 and (r["earnings_dte"] is None or r["earnings_dte"] > 14))
-    n_blue = sum(1 for r in table_rows if r["risk_bucket"] == "blue_chip")
-    n_med = sum(1 for r in table_rows if r["risk_bucket"] == "medium_risk")
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -426,8 +517,6 @@ def render_butterfly_html(results, chart_data):
     <div class="strategy-tag">Range-Bound &middot; Low ADX &middot; Rich IV/RV &middot; 20–45 DTE</div>
     <div class="summary-pills">
       <div class="sum-pill hot-teal">Clean Pin Setups (&ge;70): <strong>{n_pin}</strong></div>
-      <div class="sum-pill">Blue Chip: <strong>{n_blue}</strong></div>
-      <div class="sum-pill">Med Risk: <strong>{n_med}</strong></div>
     </div>
   </div>
   <div class="header-meta mono">{generated_at} &middot; {n_total} tickers</div>
@@ -438,9 +527,7 @@ def render_butterfly_html(results, chart_data):
     <div class="filter-bar">
       <input class="search-input" type="text" id="searchInput" placeholder="Search...">
       <div class="sep"></div>
-      <button class="chip active" id="bAll" onclick="setBucket('all')">All</button>
-      <button class="chip" id="bBlue" onclick="setBucket('blue_chip')">Blue Chip</button>
-      <button class="chip" id="bMed" onclick="setBucket('medium_risk')">Med Risk</button>
+      {bucket_chips(table_rows)}
       <div class="sep"></div>
       <button class="chip" id="fScore" onclick="toggleFilter('score')">Score &ge; 70</button>
       <button class="chip" id="fAdx" onclick="toggleFilter('adx')">ADX &lt; 20</button>
@@ -498,7 +585,7 @@ def render_butterfly_html(results, chart_data):
       </div>
       <div class="layer-group">
         <div class="layer-pill" data-l="bb" onclick="toggleLayer('bb')"><span class="swatch" style="background:#2dd4bf;"></span>BB Bands</div>
-        <div class="layer-pill" data-l="ma20" onclick="toggleLayer('ma20')"><span class="swatch" style="background:#60a5fa;"></span>20 MA</div>
+{TA_PILLS}        <div class="layer-pill" data-l="ma20" onclick="toggleLayer('ma20')"><span class="swatch" style="background:#60a5fa;"></span>20 MA</div>
         <div class="layer-pill" data-l="ma50" onclick="toggleLayer('ma50')"><span class="swatch" style="background:#f59e0b;"></span>50 MA</div>
         <div class="layer-pill" data-l="strikes" onclick="toggleLayer('strikes')"><span class="swatch" style="background:#34d399;"></span>Fly Strikes</div>
       </div>
@@ -522,7 +609,7 @@ let activeFilters = new Set();
 let filteredData = [...tableData];
 let selectedTicker = null;
 let currentRangeBars = 130;
-let layers = {{ bb: true, ma20: true, ma50: true, strikes: true }};
+let layers = {{ bb: true, ma20: true, ma50: true, strikes: true, ichimoku: true, fib: true, rsi: true }};
 
 let tvChart = null, candleSeries = null, volSeries = null;
 let ma20Series = null, ma50Series = null, bbUpSeries = null, bbMidSeries = null, bbLoSeries = null;
@@ -531,14 +618,7 @@ let priceLines = [];
 function esc(s) {{ return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
 function scoreColor(s) {{ return s >= 75 ? 'var(--teal)' : s >= 55 ? 'var(--amber)' : 'var(--red-bright)'; }}
 
-function setBucket(b) {{
-  bucketFilter = b;
-  document.getElementById('bAll').classList.toggle('active', b === 'all');
-  document.getElementById('bBlue').classList.toggle('active', b === 'blue_chip');
-  document.getElementById('bMed').classList.toggle('active', b === 'medium_risk');
-  renderTable();
-}}
-
+{BUCKET_JS}
 function toggleFilter(name) {{
   activeFilters.has(name) ? activeFilters.delete(name) : activeFilters.add(name);
   document.getElementById('fScore').classList.toggle('active-teal', activeFilters.has('score'));
@@ -568,6 +648,7 @@ function getFiltered() {{
 
   data.sort((a, b) => {{
     let av = a[sortCol], bv = b[sortCol];
+    if (sortCol === 'risk_bucket') {{ av = bucketRank(a); bv = bucketRank(b); }}
     if (av === null || av === undefined) av = sortDir > 0 ? 999999 : -999999;
     if (bv === null || bv === undefined) bv = sortDir > 0 ? 999999 : -999999;
     return (av > bv ? 1 : av < bv ? -1 : 0) * sortDir;
@@ -580,8 +661,8 @@ function renderTable() {{
   const tbody = document.getElementById('tableBody');
   tbody.innerHTML = filteredData.map(r => {{
     const sc = scoreColor(r.score);
-    const bCls = r.risk_bucket === 'blue_chip' ? 'b-blue' : 'b-purple';
-    const bTxt = r.risk_bucket === 'blue_chip' ? 'Blue Chip' : 'Med Risk';
+    const bCls = bucketClass(r);
+    const bTxt = bucketShort(r);
     const chgColor = r.day_change_pct === null ? 'var(--text-dim)' : r.day_change_pct < 0 ? 'var(--red-bright)' : 'var(--green-bright)';
     const chgTxt = r.day_change_pct === null ? '—' : (r.day_change_pct > 0 ? '+' : '') + r.day_change_pct.toFixed(2) + '%';
     const adxCol = r.adx < 20 ? 'var(--teal)' : r.adx < 25 ? 'var(--amber)' : 'var(--red-bright)';
@@ -626,6 +707,7 @@ function stepTicker(delta) {{
   document.getElementById('row-' + filteredData[next].ticker)?.scrollIntoView({{ block: 'nearest' }});
 }}
 
+{TA_JS}
 function initChart() {{
   if (tvChart || typeof LightweightCharts === 'undefined') return;
   const el = document.getElementById('tvChart');
@@ -674,7 +756,7 @@ function renderDetail(ticker) {{
   document.getElementById('dTicker').textContent = r.ticker;
   const bEl = document.getElementById('dBucket');
   bEl.textContent = r.bucket_label + (r.sector ? ' · ' + r.sector : '');
-  bEl.className = 'badge ' + (r.risk_bucket === 'blue_chip' ? 'b-blue' : 'b-purple');
+  bEl.className = 'badge ' + bucketClass(r);
   document.getElementById('dPrice').textContent = '$' + r.price.toFixed(2);
   const chgEl = document.getElementById('dChg');
   if (r.day_change_pct !== null) {{
@@ -713,7 +795,7 @@ function renderDetail(ticker) {{
       ${{barRow('ADX Slope', r.adx_slope < 0 ? 85 : 25, (r.adx_slope > 0 ? '+' : '') + r.adx_slope.toFixed(1), r.adx_slope < 0 ? '#34d399' : '#f87171')}}
     </div>`;
 
-  const bCls = r.risk_bucket === 'blue_chip' ? 'b-blue' : 'b-purple';
+  const bCls = bucketClass(r);
   document.getElementById('volCard').innerHTML = `
     <div class="card-title"><span>Vol &amp; Pin Context</span><span class="badge ${{bCls}}">${{r.bucket_label}}</span></div>
     <div class="kv-grid mono" style="margin-bottom:6px;">
@@ -732,6 +814,7 @@ function renderDetail(ticker) {{
   if (!tvChart) return;
   candleSeries.setData(cd.candles);
   volSeries.setData(cd.volumes);
+  taRender(tvChart, candleSeries, volSeries, cd, layers);
   bbUpSeries.setData(layers.bb ? (cd.bb_upper || []) : []);
   bbMidSeries.setData(layers.bb ? (cd.bb_mid || []) : []);
   bbLoSeries.setData(layers.bb ? (cd.bb_lower || []) : []);
@@ -832,8 +915,6 @@ def render_long_call_html(results, chart_data, ndx_snapshot):
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
     n_total = len(table_rows)
     n_signals = sum(1 for r in table_rows if r["signal"])
-    n_blue = sum(1 for r in table_rows if r["risk_bucket"] == "blue_chip")
-    n_med = sum(1 for r in table_rows if r["risk_bucket"] == "medium_risk")
     ndx_price = ndx_snapshot.get("price", 0)
     ndx_roc = ndx_snapshot.get("roc_10", 0)
     ndx_acc = ndx_snapshot.get("accel_10", 0)
@@ -859,8 +940,6 @@ def render_long_call_html(results, chart_data, ndx_snapshot):
     <div class="summary-pills">
       <div class="sum-pill hot-green">Active Signals: <strong>{n_signals}</strong></div>
       <div class="sum-pill mono">NDX <strong>{ndx_price:,.0f}</strong> &middot; {ndx_roc:+.1f}% ({ndx_acc:+.1f}pp)</div>
-      <div class="sum-pill">Blue Chip: <strong>{n_blue}</strong></div>
-      <div class="sum-pill">Med Risk: <strong>{n_med}</strong></div>
     </div>
   </div>
   <div class="header-meta mono">{generated_at} &middot; {n_total} tickers</div>
@@ -871,9 +950,7 @@ def render_long_call_html(results, chart_data, ndx_snapshot):
     <div class="filter-bar">
       <input class="search-input" type="text" id="searchInput" placeholder="Search...">
       <div class="sep"></div>
-      <button class="chip active" id="bAll" onclick="setBucket('all')">All</button>
-      <button class="chip" id="bBlue" onclick="setBucket('blue_chip')">Blue Chip</button>
-      <button class="chip" id="bMed" onclick="setBucket('medium_risk')">Med Risk</button>
+      {bucket_chips(table_rows)}
       <div class="sep"></div>
       <button class="chip" id="fSig" onclick="toggleFilter('sig')">Signals Only</button>
       <button class="chip" id="fBt" onclick="toggleFilter('bt')">BT Edge (&ge;60%)</button>
@@ -931,7 +1008,7 @@ def render_long_call_html(results, chart_data, ndx_snapshot):
         <button class="tf-btn active" data-tf="260" onclick="setRange(260)">1Y</button>
       </div>
       <div class="layer-group">
-        <div class="layer-pill" data-l="ma20" onclick="toggleLayer('ma20')"><span class="swatch" style="background:#60a5fa;"></span>20 MA</div>
+{TA_PILLS}        <div class="layer-pill" data-l="ma20" onclick="toggleLayer('ma20')"><span class="swatch" style="background:#60a5fa;"></span>20 MA</div>
         <div class="layer-pill" data-l="ma50" onclick="toggleLayer('ma50')"><span class="swatch" style="background:#f59e0b;"></span>50 MA</div>
         <div class="layer-pill" data-l="ma200" onclick="toggleLayer('ma200')"><span class="swatch" style="background:#a78bfa;"></span>200 MA</div>
         <div class="layer-pill" data-l="strikes" onclick="toggleLayer('strikes')"><span class="swatch" style="background:#34d399;"></span>LEAPS Strikes</div>
@@ -957,7 +1034,7 @@ let activeFilters = new Set();
 let filteredData = [...tableData];
 let selectedTicker = null;
 let currentRangeBars = 260;
-let layers = {{ ma20: true, ma50: true, ma200: true, strikes: true, markers: true }};
+let layers = {{ ma20: true, ma50: true, ma200: true, strikes: true, markers: true, ichimoku: true, fib: true, rsi: true }};
 
 let tvChart = null, candleSeries = null, volSeries = null;
 let ma20Series = null, ma50Series = null, ma200Series = null;
@@ -966,14 +1043,7 @@ let priceLines = [];
 function esc(s) {{ return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
 function scoreColor(s) {{ return s >= 75 ? 'var(--green-bright)' : s >= 55 ? 'var(--amber)' : 'var(--red-bright)'; }}
 
-function setBucket(b) {{
-  bucketFilter = b;
-  document.getElementById('bAll').classList.toggle('active', b === 'all');
-  document.getElementById('bBlue').classList.toggle('active', b === 'blue_chip');
-  document.getElementById('bMed').classList.toggle('active', b === 'medium_risk');
-  renderTable();
-}}
-
+{BUCKET_JS}
 function toggleFilter(name) {{
   activeFilters.has(name) ? activeFilters.delete(name) : activeFilters.add(name);
   document.getElementById('fSig').classList.toggle('active-green', activeFilters.has('sig'));
@@ -1006,6 +1076,7 @@ function getFiltered() {{
       if (a.signal !== b.signal) return (b.signal ? 1 : 0) - (a.signal ? 1 : 0);
     }}
     let av = a[sortCol], bv = b[sortCol];
+    if (sortCol === 'risk_bucket') {{ av = bucketRank(a); bv = bucketRank(b); }}
     if (typeof av === 'boolean') av = av ? 1 : 0;
     if (typeof bv === 'boolean') bv = bv ? 1 : 0;
     if (av === null || av === undefined) av = sortDir > 0 ? 999999 : -999999;
@@ -1020,8 +1091,8 @@ function renderTable() {{
   const tbody = document.getElementById('tableBody');
   tbody.innerHTML = filteredData.map(r => {{
     const sc = scoreColor(r.score);
-    const bCls = r.risk_bucket === 'blue_chip' ? 'b-blue' : 'b-purple';
-    const bTxt = r.risk_bucket === 'blue_chip' ? 'Blue Chip' : 'Med Risk';
+    const bCls = bucketClass(r);
+    const bTxt = bucketShort(r);
     const stCls = r.signal ? 'b-green' : r.trend ? 'b-blue' : r.pullback ? 'b-amber' : 'b-dim';
     const stTxt = r.signal ? 'SIGNAL' : r.trend ? 'TREND' : r.pullback ? 'PULLBACK' : 'WAIT';
     const chgColor = r.day_change_pct === null ? 'var(--text-dim)' : r.day_change_pct < 0 ? 'var(--red-bright)' : 'var(--green-bright)';
@@ -1066,6 +1137,7 @@ function stepTicker(delta) {{
   document.getElementById('row-' + filteredData[next].ticker)?.scrollIntoView({{ block: 'nearest' }});
 }}
 
+{TA_JS}
 function initChart() {{
   if (tvChart || typeof LightweightCharts === 'undefined') return;
   const el = document.getElementById('tvChart');
@@ -1115,7 +1187,7 @@ function renderDetail(ticker) {{
   sEl.className = 'badge ' + (r.signal ? 'b-green' : r.trend ? 'b-blue' : 'b-dim');
   const bEl = document.getElementById('dBucket');
   bEl.textContent = r.bucket_label + (r.sector ? ' · ' + r.sector : '');
-  bEl.className = 'badge ' + (r.risk_bucket === 'blue_chip' ? 'b-blue' : 'b-purple');
+  bEl.className = 'badge ' + bucketClass(r);
   document.getElementById('dPrice').textContent = '$' + r.price.toFixed(2);
   const chgEl = document.getElementById('dChg');
   if (r.day_change_pct !== null) {{
@@ -1157,7 +1229,7 @@ function renderDetail(ticker) {{
     <div class="card-title"><span>3Y Signal Backtest</span><span class="mono" style="color:${{scoreColor(r.score)}};font-weight:700;">${{r.score}} / 100</span></div>
     <div class="kv-grid" style="margin-top:8px;">No prior signals fired in the 3-year lookback window.</div>`;
 
-  const bCls = r.risk_bucket === 'blue_chip' ? 'b-blue' : 'b-purple';
+  const bCls = bucketClass(r);
   document.getElementById('trendCard').innerHTML = `
     <div class="card-title"><span>Structure &amp; Vol</span><span class="badge ${{bCls}}">${{r.bucket_label}}</span></div>
     <div class="kv-grid mono" style="margin-bottom:6px;">
@@ -1177,6 +1249,7 @@ function renderDetail(ticker) {{
   if (!tvChart) return;
   candleSeries.setData(cd.candles);
   volSeries.setData(cd.volumes);
+  taRender(tvChart, candleSeries, volSeries, cd, layers);
   ma20Series.setData(layers.ma20 ? (cd.ma20 || []) : []);
   ma50Series.setData(layers.ma50 ? (cd.ma50 || []) : []);
   ma200Series.setData(layers.ma200 ? (cd.ma200 || []) : []);
@@ -1264,8 +1337,6 @@ def render_straddle_html(results, chart_data):
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
     n_total = len(table_rows)
     n_cheap = sum(1 for r in table_rows if r["iv_rank"] is not None and r["iv_rank"] < 20)
-    n_blue = sum(1 for r in table_rows if r["risk_bucket"] == "blue_chip")
-    n_med = sum(1 for r in table_rows if r["risk_bucket"] == "medium_risk")
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1287,8 +1358,6 @@ def render_straddle_html(results, chart_data):
     <div class="strategy-tag">Cheap IV Rank &middot; IV &lt; RV &middot; BB Squeeze &middot; Breakout / Catalysts</div>
     <div class="summary-pills">
       <div class="sum-pill hot-orange">Cheapest Vol (IVR &lt; 20): <strong>{n_cheap}</strong></div>
-      <div class="sum-pill">Blue Chip: <strong>{n_blue}</strong></div>
-      <div class="sum-pill">Med Risk: <strong>{n_med}</strong></div>
     </div>
   </div>
   <div class="header-meta mono">{generated_at} &middot; {n_total} tickers</div>
@@ -1299,9 +1368,7 @@ def render_straddle_html(results, chart_data):
     <div class="filter-bar">
       <input class="search-input" type="text" id="searchInput" placeholder="Search...">
       <div class="sep"></div>
-      <button class="chip active" id="bAll" onclick="setBucket('all')">All</button>
-      <button class="chip" id="bBlue" onclick="setBucket('blue_chip')">Blue Chip</button>
-      <button class="chip" id="bMed" onclick="setBucket('medium_risk')">Med Risk</button>
+      {bucket_chips(table_rows)}
       <div class="sep"></div>
       <button class="chip" id="fCheap" onclick="toggleFilter('cheap')">IVR &lt; 25</button>
       <button class="chip" id="fIvrv" onclick="toggleFilter('ivrv')">IV &lt; RV</button>
@@ -1359,7 +1426,7 @@ def render_straddle_html(results, chart_data):
       </div>
       <div class="layer-group">
         <div class="layer-pill" data-l="bb" onclick="toggleLayer('bb')"><span class="swatch" style="background:#fb923c;"></span>BB Squeeze</div>
-        <div class="layer-pill" data-l="ma20" onclick="toggleLayer('ma20')"><span class="swatch" style="background:#60a5fa;"></span>20 MA</div>
+{TA_PILLS}        <div class="layer-pill" data-l="ma20" onclick="toggleLayer('ma20')"><span class="swatch" style="background:#60a5fa;"></span>20 MA</div>
         <div class="layer-pill" data-l="ma50" onclick="toggleLayer('ma50')"><span class="swatch" style="background:#a78bfa;"></span>50 MA</div>
         <div class="layer-pill" data-l="be" onclick="toggleLayer('be')"><span class="swatch" style="background:#34d399;"></span>Breakevens</div>
       </div>
@@ -1383,7 +1450,7 @@ let activeFilters = new Set();
 let filteredData = [...tableData];
 let selectedTicker = null;
 let currentRangeBars = 130;
-let layers = {{ bb: true, ma20: true, ma50: true, be: true }};
+let layers = {{ bb: true, ma20: true, ma50: true, be: true, ichimoku: true, fib: true, rsi: true }};
 
 let tvChart = null, candleSeries = null, volSeries = null;
 let ma20Series = null, ma50Series = null, bbUpSeries = null, bbMidSeries = null, bbLoSeries = null;
@@ -1392,14 +1459,7 @@ let priceLines = [];
 function esc(s) {{ return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
 function scoreColor(s) {{ return s >= 75 ? 'var(--orange)' : s >= 55 ? 'var(--amber)' : 'var(--text-dim)'; }}
 
-function setBucket(b) {{
-  bucketFilter = b;
-  document.getElementById('bAll').classList.toggle('active', b === 'all');
-  document.getElementById('bBlue').classList.toggle('active', b === 'blue_chip');
-  document.getElementById('bMed').classList.toggle('active', b === 'medium_risk');
-  renderTable();
-}}
-
+{BUCKET_JS}
 function toggleFilter(name) {{
   activeFilters.has(name) ? activeFilters.delete(name) : activeFilters.add(name);
   document.getElementById('fCheap').classList.toggle('active-orange', activeFilters.has('cheap'));
@@ -1429,6 +1489,7 @@ function getFiltered() {{
 
   data.sort((a, b) => {{
     let av = a[sortCol], bv = b[sortCol];
+    if (sortCol === 'risk_bucket') {{ av = bucketRank(a); bv = bucketRank(b); }}
     if (av === null || av === undefined) av = sortDir > 0 ? 999999 : -999999;
     if (bv === null || bv === undefined) bv = sortDir > 0 ? 999999 : -999999;
     return (av > bv ? 1 : av < bv ? -1 : 0) * sortDir;
@@ -1441,8 +1502,8 @@ function renderTable() {{
   const tbody = document.getElementById('tableBody');
   tbody.innerHTML = filteredData.map(r => {{
     const sc = scoreColor(r.score);
-    const bCls = r.risk_bucket === 'blue_chip' ? 'b-blue' : 'b-purple';
-    const bTxt = r.risk_bucket === 'blue_chip' ? 'Blue Chip' : 'Med Risk';
+    const bCls = bucketClass(r);
+    const bTxt = bucketShort(r);
     const chgColor = r.day_change_pct === null ? 'var(--text-dim)' : r.day_change_pct < 0 ? 'var(--red-bright)' : 'var(--green-bright)';
     const chgTxt = r.day_change_pct === null ? '—' : (r.day_change_pct > 0 ? '+' : '') + r.day_change_pct.toFixed(2) + '%';
     const ivTxt = r.iv !== null ? r.iv.toFixed(0) + '%' : '—';
@@ -1488,6 +1549,7 @@ function stepTicker(delta) {{
   document.getElementById('row-' + filteredData[next].ticker)?.scrollIntoView({{ block: 'nearest' }});
 }}
 
+{TA_JS}
 function initChart() {{
   if (tvChart || typeof LightweightCharts === 'undefined') return;
   const el = document.getElementById('tvChart');
@@ -1536,7 +1598,7 @@ function renderDetail(ticker) {{
   document.getElementById('dTicker').textContent = r.ticker;
   const bEl = document.getElementById('dBucket');
   bEl.textContent = r.bucket_label + (r.sector ? ' · ' + r.sector : '');
-  bEl.className = 'badge ' + (r.risk_bucket === 'blue_chip' ? 'b-blue' : 'b-purple');
+  bEl.className = 'badge ' + bucketClass(r);
   document.getElementById('dPrice').textContent = '$' + r.price.toFixed(2);
   const chgEl = document.getElementById('dChg');
   if (r.day_change_pct !== null) {{
@@ -1579,7 +1641,7 @@ function renderDetail(ticker) {{
       ${{barRow('Term Str.', r.iv_term !== null ? Math.max(0, (1.3 - r.iv_term) / 0.6 * 100) : 50, r.iv_term !== null ? r.iv_term.toFixed(2) + 'x' : '—', '#a78bfa')}}
     </div>`;
 
-  const bCls = r.risk_bucket === 'blue_chip' ? 'b-blue' : 'b-purple';
+  const bCls = bucketClass(r);
   document.getElementById('moveCard').innerHTML = `
     <div class="card-title"><span>Breakout &amp; Squeeze</span><span class="badge ${{bCls}}">${{r.bucket_label}}</span></div>
     <div class="kv-grid mono" style="margin-bottom:6px;">
@@ -1597,6 +1659,7 @@ function renderDetail(ticker) {{
   if (!tvChart) return;
   candleSeries.setData(cd.candles);
   volSeries.setData(cd.volumes);
+  taRender(tvChart, candleSeries, volSeries, cd, layers);
   bbUpSeries.setData(layers.bb ? (cd.bb_upper || []) : []);
   bbMidSeries.setData(layers.bb ? (cd.bb_mid || []) : []);
   bbLoSeries.setData(layers.bb ? (cd.bb_lower || []) : []);

@@ -66,12 +66,35 @@ def save_options(cache_dir, ticker, data):
         pickle.dump(data, f)
 
 
+def usable_expirations(data):
+    """Expiries with at least three calls and three puts within 15% of spot.
+
+    Newly listed weeklies can have few or no strikes, which would leave a
+    ticker without a trade even though the next expiry over is fully listed.
+    """
+    expirations, spot = data.get("expirations") or [], data.get("spot")
+    if not spot:
+        return expirations
+
+    def near(frame):
+        return 0 if frame is None or len(frame) == 0 else int(
+            ((frame["strike"].astype(float) / float(spot) - 1).abs() <= 0.15).sum())
+
+    chains = data.get("chains") or {}
+    usable = [e for e in expirations if e in chains
+              and near(chains[e].get("calls")) >= 3 and near(chains[e].get("puts")) >= 3]
+    return usable or expirations
+
+
 def load_options(cache_dir, ticker):
     path = os.path.join(cache_dir, "options", f"{ticker}.pkl")
     if not os.path.exists(path):
         return None
     with open(path, "rb") as f:
-        return pickle.load(f)
+        data = pickle.load(f)
+    if data:
+        data["expirations"] = usable_expirations(data)
+    return data
 
 
 # ── EARNINGS DATA ──────────────────────────────────────────────────────────

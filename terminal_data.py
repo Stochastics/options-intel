@@ -12,6 +12,7 @@ import pandas as pd
 
 from cache_utils import latest_cache_dir, load_earnings, load_meta, load_options
 from morning_briefing import _trade_days
+from scanner_v3_ui import BUCKETS
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "data" / "terminal"
@@ -231,10 +232,22 @@ def watchlist():
             if (m := ENTRY_RE.match(line))]
 
 
+def watchlist_buckets():
+    """Risk bucket for each ticker, as written in the watchlist file."""
+    out, current = {}, None
+    for line in WATCHLIST.read_text().splitlines() if WATCHLIST.exists() else []:
+        if m := ENTRY_RE.match(line):
+            current = m.group(2).upper()
+            out[current] = "blue_chip"
+        elif current and (m := re.match(r"\s*risk_bucket:\s*(\w+)", line)):
+            out[current] = m.group(1).lower()
+    return out
+
+
 def edit_watchlist(action, ticker, bucket="medium_risk", sector=""):
-    """Add or remove one entry, leaving the rest of the file (and comments) as is."""
+    """Add, remove or re-bucket one entry, leaving the rest of the file (and comments) as is."""
     ticker = ticker.strip().upper()
-    if not TICKER_RE.match(ticker) or action not in ("add", "remove"):
+    if not TICKER_RE.match(ticker) or action not in ("add", "remove", "bucket"):
         raise ValueError("Enter a valid ticker.")
     lines = WATCHLIST.read_text().splitlines()
     starts = [(i, m) for i, line in enumerate(lines) if (m := ENTRY_RE.match(line))]
@@ -246,10 +259,12 @@ def edit_watchlist(action, ticker, bucket="medium_risk", sector=""):
             j += 1
         return j
 
+    if action != "remove" and bucket not in BUCKETS:
+        raise ValueError("Unknown risk bucket.")
     if action == "add":
         if found:
             raise ValueError(f"{ticker} is already on the watchlist.")
-        if bucket not in ("blue_chip", "medium_risk") or not starts:
+        if not starts:
             raise ValueError("Cannot add to this watchlist.")
         sector = re.sub(r"[^A-Za-z0-9 /&().\-]", "", sector).strip() or "Other"
         i, m = starts[-1]
@@ -260,7 +275,12 @@ def edit_watchlist(action, ticker, bucket="medium_risk", sector=""):
         if not found:
             raise ValueError(f"{ticker} is not on the watchlist.")
         i, m = found[0]
-        del lines[i:end_of(i, len(m.group(1)))]
+        end = end_of(i, len(m.group(1)))
+        if action == "remove":
+            del lines[i:end]
+        else:
+            rest = [x for x in lines[i + 1:end] if not x.strip().startswith("risk_bucket:")]
+            lines[i + 1:end] = [f"{m.group(1)}  risk_bucket: {bucket}", *rest]
     OUT.mkdir(parents=True, exist_ok=True)
     shutil.copy(WATCHLIST, OUT / "watchlist.backup.yaml")
     WATCHLIST.write_text("\n".join(lines) + "\n")
@@ -293,8 +313,7 @@ def ticker_view(ticker):
         raise ValueError("Enter a valid ticker.")
     cache = latest_cache_dir()
     found = {s: rows(s).get(ticker) for s in SCREENS}
-    candles = next((page_data(s)[1][ticker]["candles"] for s in SCREENS
-                    if ticker in page_data(s)[1]), [])
+    chart = next((page_data(s)[1][ticker] for s in SCREENS if ticker in page_data(s)[1]), None)
     chain_data = load_options(cache, ticker) if cache else None
     puts, flow = [], None
     if chain_data:
@@ -303,7 +322,8 @@ def ticker_view(ticker):
         expiry = (found["wheel"] or {}).get("opt_expiry")
         if expiry in chains and spot:
             frame = chains[expiry]["puts"]
-            near = frame[(frame["strike"] >= spot * 0.8) & (frame["strike"] <= spot * 1.02)]
+            floor = min(spot * 0.8, (found["wheel"] or {}).get("opt_strike") or spot)
+            near = frame[(frame["strike"] >= floor) & (frame["strike"] <= spot * 1.02)]
             for _, r in near.iterrows():
                 puts.append({"expiry": expiry, "strike": num(r["strike"]), "bid": num(r.get("bid")),
                              "ask": num(r.get("ask")), "oi": num(r.get("openInterest")),
@@ -317,7 +337,7 @@ def ticker_view(ticker):
                 total[side] += int(volume.where(_trade_days(df) == session, 0).sum())
             flow = {**total, "session": session.date().isoformat()}
     earnings = load_earnings(cache, ticker) if cache else (None, None)
-    return clean({"ticker": ticker, "screens": found, "candles": candles[-180:], "puts": puts,
+    return clean({"ticker": ticker, "screens": found, "chart": chart, "puts": puts,
                   "flow": flow, "earnings_date": earnings[1], "on_watchlist": ticker in watchlist(),
                   "positions": [p for p in positions() if p["ticker"] == ticker]})
 
