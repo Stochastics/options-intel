@@ -134,6 +134,14 @@ TICKER_ALIASES = {
     "C": ("citigroup", "citi"),
     "MS": ("morgan stanley",),
     "GS": ("goldman sachs", "goldman"),
+    "PANW": ("palo alto networks",),
+    "CRWD": ("crowdstrike",),
+    "FTNT": ("fortinet",),
+    "NET": ("cloudflare",),
+    "ZS": ("zscaler",),
+    "RBRK": ("rubrik",),
+    "S": ("sentinelone",),
+    "NTSK": ("netskope",),
 }
 
 

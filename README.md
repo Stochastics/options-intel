@@ -573,7 +573,7 @@ way.
 
 | Files | Purpose |
 |---|---|
-| `put_scanner.py`, `long_call_scanner.py`, `butterfly_scanner.py`, `straddle_scanner.py` | Strategy scanners |
+| `put_scanner.py`, `long_call_scanner.py`, `condor_scanner.py`, `butterfly_scanner.py`, `straddle_scanner.py` | Strategy scanners |
 | `data_pull.py`, `cache_utils.py` | Market data and shared cache |
 | `daily.sh`, `morning.sh`, `morning_briefing.py` | Scanner and market briefing workflows |
 | `strategy_selector.py` | Compare and rank strategy setups |

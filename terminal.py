@@ -25,6 +25,7 @@ WATCHLIST = "watchlist.yaml"
 PAGES = [
     ("Briefing", "briefing.html", "morning_briefing.py", []),
     ("Wheel", "wheel.html", "put_scanner.py", ["-w", WATCHLIST, "--cache"]),
+    ("Iron Condors", "condors.html", "condor_scanner.py", ["-w", WATCHLIST, "--cache"]),
     ("Long Calls", "long_calls.html", "long_call_scanner.py", ["-w", WATCHLIST, "--cache"]),
     ("Butterflies", "butterflies.html", "butterfly_scanner.py", ["-w", WATCHLIST, "--cache"]),
     ("Straddles", "straddles.html", "straddle_scanner.py", ["-w", WATCHLIST, "--cache"]),

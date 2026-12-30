@@ -18,7 +18,7 @@ OUT = ROOT / "data" / "terminal"
 HISTORY = OUT / "history"
 WATCHLIST = ROOT / "watchlist.yaml"
 
-SCREENS = {"wheel": "wheel.html", "long_calls": "long_calls.html",
+SCREENS = {"wheel": "wheel.html", "condors": "condors.html", "long_calls": "long_calls.html",
            "butterflies": "butterflies.html", "straddles": "straddles.html"}
 TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,6}$")
 
@@ -88,6 +88,8 @@ def changes():
     items = []
     for screen in SCREENS:
         before, after = old.get(screen, {}), new.get(screen, {})
+        if not before:  # a screen added since then has nothing to compare with
+            continue
         top = lambda d: set(sorted(d, key=lambda t: d[t].get("score") or 0, reverse=True)[:10])
         for ticker, row in after.items():
             prior = before.get(ticker, {}).get("score")

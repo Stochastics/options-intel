@@ -32,7 +32,7 @@
 <script src="/synth.js"></script>
 <script>
 const TABS=[['command','Command'],['breaking','Breaking'],['watchlist','Watchlist'],
- ['briefing','Briefing'],['wheel','Wheel'],['long_calls','Long Calls'],['butterflies','Butterflies'],['straddles','Straddles']];
+ ['briefing','Briefing'],['wheel','Wheel'],['condors','Iron Condors'],['long_calls','Long Calls'],['butterflies','Butterflies'],['straddles','Straddles']];
 const NATIVE=['command','breaking','watchlist','ticker'];
 const $=id=>document.getElementById(id), main=$('main'), frame=$('frame');
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
@@ -41,7 +41,7 @@ const usd=(v,d=0)=>v==null?'—':(v<0?'-$':'$')+n(Math.abs(v),d);
 const link=t=>t?`<a href="#ticker/${esc(t)}">${esc(t)}</a>`:'';
 const table=(head,body,empty)=>body.length?`<table><tr>${head.map(h=>`<th>${h}</th>`).join('')}</tr>${body.map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</table>`:`<div class="dim">${empty}</div>`;
 const box=(title,html,cls='')=>`<section class="${cls}"><h2>${title}</h2>${html}</section>`;
-const names={wheel:'WHEEL',long_calls:'LONG CALLS',butterflies:'BUTTERFLIES',straddles:'STRADDLES'};
+const names={wheel:'WHEEL',condors:'IRON CONDORS',long_calls:'LONG CALLS',butterflies:'BUTTERFLIES',straddles:'STRADDLES'};
 let built={}, wasRunning=false;
 
 async function api(path,body){
