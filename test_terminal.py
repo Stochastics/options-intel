@@ -2,7 +2,6 @@
 
 import tempfile
 import unittest
-from datetime import date
 from pathlib import Path
 from unittest import mock
 
@@ -10,33 +9,6 @@ import pandas as pd
 
 import terminal_data as td
 from scanner_v3_ui import compute_overlays
-
-
-def chain(bid=1.0, ask=1.2, spot=100.0):
-    puts = pd.DataFrame([{"strike": 95.0, "bid": bid, "ask": ask, "lastPrice": 9.0}])
-    return {"spot": spot, "chains": {"2027-02-05": {"puts": puts, "calls": puts}}}
-
-
-PUT = {"id": 1, "ticker": "ABC", "type": "short_put", "strike": 95.0,
-       "expiry": "2027-02-05", "qty": 2, "price": 3.0}
-
-
-class MarkTests(unittest.TestCase):
-    def test_short_put_profit_and_flags(self):
-        out = td.mark(PUT, chain(), "2027-01-20", today=date(2026, 12, 28))
-        self.assertEqual(out["pnl"], 380.0)
-        self.assertEqual(out["cushion"], 5.0)
-        self.assertIn("63% of premium captured", out["flags"])
-        self.assertIn("Earnings 2027-01-20 before expiry", out["flags"])
-
-    def test_missing_quote_uses_last_and_says_so(self):
-        out = td.mark(PUT, chain(bid=0, ask=0, spot=90), None, today=date(2026, 12, 28))
-        self.assertEqual((out["mark"], out["quoted"]), (9.0, False))
-        self.assertIn("In the money", out["flags"])
-
-    def test_unknown_contract_has_no_pnl(self):
-        out = td.mark({**PUT, "strike": 50.0}, chain(), None, today=date(2026, 12, 28))
-        self.assertIsNone(out["pnl"])
 
 
 class WatchlistTests(unittest.TestCase):

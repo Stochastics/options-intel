@@ -20,15 +20,20 @@
  a{color:#7dd3fc;cursor:pointer} .good{color:#34d399} .bad{color:#f87171} .dim{color:#8b98ad}
  form{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px} form input{width:100px}
  #chart{height:460px;margin-top:8px}
+ .wild{padding:12px 0;border-bottom:1px solid #172033;line-height:1.5;overflow-wrap:anywhere} .wild:last-child{border:0}
+ .wild b{font-size:15px;color:#fff} .wild ul{margin:6px 0 0;padding-left:18px}
+ .kind{display:inline-block;margin-right:8px;padding:1px 7px;border-radius:4px;border:1px solid #334155;font-size:11px}
+ .MOVE{color:#34d399} .FLOW{color:#7dd3fc} .VOLATILITY{color:#c084fc} .NEWS{color:#fbbf24}
 </style></head><body>
 <nav id="nav"><span class="brand">STRIKE DESK</span>
  <input id="search" list="symbols" placeholder="Ticker ⏎"><datalist id="symbols"></datalist>
- <span id="info"></span><button id="refresh">Refresh data</button></nav>
+ <button id="music">▶ Song</button><span id="info"></span><button id="refresh">Refresh data</button></nav>
 <main id="main"></main><iframe id="frame" hidden></iframe>
+<script src="/synth.js"></script>
 <script>
-const TABS=[['command','Command'],['positions','Positions'],['watchlist','Watchlist'],
+const TABS=[['command','Command'],['breaking','Breaking'],['watchlist','Watchlist'],
  ['briefing','Briefing'],['wheel','Wheel'],['long_calls','Long Calls'],['butterflies','Butterflies'],['straddles','Straddles']];
-const NATIVE=['command','positions','watchlist','ticker'];
+const NATIVE=['command','breaking','watchlist','ticker'];
 const $=id=>document.getElementById(id), main=$('main'), frame=$('frame');
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const n=(v,d=2)=>v==null?'—':Number(v).toLocaleString(undefined,{minimumFractionDigits:d,maximumFractionDigits:d});
@@ -45,42 +50,39 @@ async function api(path,body){
 }
 const route=()=>{const [tab,arg]=location.hash.slice(1).split('/');return [tab||'command',arg]};
 
-const positionTable=(list,removable)=>table(['Ticker','Trade','Expiry','DTE','Qty','Entry','Mark','P/L','Cushion','Flags'].concat(removable?['']:[]),
-  list.map(p=>[link(p.ticker),esc(p.type.replace('_',' '))+' '+p.strike,esc(p.expiry),p.dte,p.qty,n(p.price),
-    n(p.mark)+(p.mark!=null&&!p.quoted?' <span class="dim">(last)</span>':''),
-    `<span class="${p.pnl<0?'bad':'good'}">${usd(p.pnl)}</span>`,p.cushion==null?'—':n(p.cushion,1)+'%',
-    `<span class="bad">${p.flags.map(esc).join('<br>')}</span>`].concat(removable?[`<button data-del="${p.id}">Remove</button>`]:[])),
-  'No open positions entered.');
+const out=(url,text)=>/^https?:/.test(url||'')?`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>`:esc(text);
+const stories=(d,full)=>(d.failed.length?`<p class="bad">Could not check: ${esc(d.failed.join(', '))}.</p>`:'')
+  +(d.items.length?(full?d.items:d.items.slice(0,5)).map(i=>`<div class="wild"><span class="kind ${i.kind}">${i.kind}</span>${i.ticker?link(i.ticker)+' ':''}<b>${i.link?out(i.link,i.title):esc(i.title)}</b>
+    ${full?`<div class="dim">${esc(i.detail)}</div>`+((i.more||[]).length?'<ul>'+i.more.map(m=>`<li>${out(m.link,m.title)} <span class="dim">${esc(m.outlet)}</span></li>`).join('')+'</ul>':''):''}</div>`).join('')
+    :d.failed.length?'':'<p>Nothing crazy right now.</p>');
+// Loads on its own so the rest of the front page does not wait for it.
+async function breakingPanel(){
+  let html; try{const d=await api('/api/wild');html=stories(d,false)+'<p><a href="#breaking">See everything ('+d.items.length+')</a></p>'}
+  catch(e){html=`<div class="bad">${esc(e.message)}</div>`}
+  if($('hot')) $('hot').innerHTML=html;
+}
 
 const views={
  async command(){
   const d=await api('/api/overview');
   $('symbols').innerHTML=d.tickers.map(t=>`<option value="${esc(t)}">`).join('');
   main.innerHTML='<div class="grid">'
+   +box('BREAKING','<div id="hot" class="dim">Checking prices, option flow and headlines…</div>','wide')
    +box('ALERTS',table(['Ticker','Alert'],d.alerts.map(a=>[link(a.ticker),`<span class="${a.level}">${esc(a.text)}</span>`]),'Nothing needs attention.'))
    +box('WHAT CHANGED'+(d.changes.since?' SINCE '+esc(d.changes.since):''),table(['Ticker','Screen','Was','Now'],
      d.changes.items.map(i=>[link(i.ticker),names[i.screen],i.was??'—',i.score+(i.entered?' <span class="good">new top 10</span>':'')]),
      d.changes.since?'No big moves.':'Comparisons start after a second day of data.'))
    +Object.entries(d.picks).map(([s,list])=>box('TOP '+names[s],table(['Ticker','Score','Price','Earnings in'],
      list.map(r=>[link(r.ticker),r.score,usd(r.price,2),r.earnings_dte==null?'—':r.earnings_dte+'d']),'No data yet.'))).join('')+'</div>';
+  breakingPanel();
  },
- async positions(){
-  const d=await api('/api/positions'), log=d.log, account=+localStorage.account||0;
-  const pct=v=>account?n(v/account*100,1)+'%':'—', group=k=>Object.entries(d.exposure.reduce((a,e)=>(a[e[k]]=(a[e[k]]||0)+e.cash,a),{})).sort((a,b)=>b[1]-a[1]);
-  main.innerHTML='<div class="grid">'
-   +box('OPEN POSITIONS',positionTable(d.open,true)+`<form id="add"><input name="ticker" placeholder="Ticker" required>
-     <select name="type"><option value="short_put">short put</option><option value="short_call">short call</option><option value="long_call">long call</option><option value="long_put">long put</option></select>
-     <input name="strike" type="number" step="any" min="0" placeholder="Strike" required><input name="expiry" type="date" style="width:150px" required>
-     <input name="qty" type="number" min="1" step="1" placeholder="Contracts" required><input name="price" type="number" step="any" min="0" placeholder="Price/share" required>
-     <button>Add position</button></form>`,'wide')
-   +box('CASH-SECURED PUT EXPOSURE',`<form><input id="account" type="number" min="0" placeholder="Account $" value="${account||''}"></form>`
-     +table(['Ticker','Cash','% acct'],group('ticker').map(([k,v])=>[link(k),usd(v),pct(v)]),'No open short puts.')
-     +table(['Sector','Cash','% acct'],group('sector').map(([k,v])=>[esc(k),usd(v),pct(v)]),''))
-   +box('CLOSED TRADES (positions.csv)',log?table(['Stat','Value'],[['Trades',log.trades],['Total P/L',usd(log.total)],['Win rate',n(log.win_rate,0)+'%'],['Average win',usd(log.avg_win)],['Average loss',usd(log.avg_loss)],['Profit factor',n(log.profit_factor)]],'')
-     +table(['Symbol','Type','Closed','P/L'],log.recent.map(r=>[esc(r.symbol),esc(r.type),esc(r.closed),usd(r.pnl)]),''):'<div class="dim">No trade log found.</div>')+'</div>';
-  $('account').onchange=e=>{localStorage.account=e.target.value;draw()};
-  $('add').onsubmit=e=>{e.preventDefault();act('/api/positions',Object.fromEntries(new FormData(e.target)))};
-  main.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>confirm('Remove this position?')&&act('/api/positions/delete',{id:+b.dataset.del}));
+ async breaking(){
+  main.innerHTML='<div class="grid">'+box('BREAKING','<div class="dim">Checking prices, option flow and headlines…</div>','wide')+'</div>';
+  const d=await api('/api/wild'); if(route()[0]!=='breaking') return;
+  const when=t=>t?new Date(t).toLocaleString():'—';
+  main.innerHTML='<div class="grid">'+box('BREAKING ('+d.items.length+')',stories(d,true)
+    +`<p class="dim">Prices and news checked ${when(d.checked)}. Option flow and volatility are from the last refresh, ${when(d.flow_as_of)}.<br>
+      Headlines are picked by keyword and can be old or wrong, so open one before trading on it.</p>`,'wide')+'</div>';
  },
  async watchlist(){
   const d=await api('/api/watchlist'), list=Object.entries(d.tickers);
@@ -95,17 +97,15 @@ const views={
   main.querySelectorAll('[data-rm]').forEach(b=>b.onclick=()=>confirm('Remove '+b.dataset.rm+' from the watchlist?')&&act('/api/watchlist',{action:'remove',ticker:b.dataset.rm}));
  },
  async ticker(symbol){
-  const d=await api('/api/ticker?s='+encodeURIComponent(symbol)), s=d.screens, w=s.wheel, account=+localStorage.account||0;
+  const d=await api('/api/ticker?s='+encodeURIComponent(symbol)), s=d.screens, w=s.wheel;
   const size=w&&w.opt_strike&&w.opt_mid!=null?table(['Wheel put, 1 contract',''],[['Strike / expiry',w.opt_strike+' / '+esc(w.opt_expiry)],['Premium (mid)',usd(w.opt_mid*100)],
-     ['Cash required',usd(w.opt_strike*100)],['Breakeven',usd(w.opt_strike-w.opt_mid,2)],['Return on cash',n(w.opt_mid/w.opt_strike*100)+'%'],
-     ['Share of account',account?n(w.opt_strike*10000/account,1)+'%':'set account size on Positions']],''):'<div class="dim">No wheel put for this ticker.</div>';
+     ['Cash required',usd(w.opt_strike*100)],['Breakeven',usd(w.opt_strike-w.opt_mid,2)],['Return on cash',n(w.opt_mid/w.opt_strike*100)+'%']],''):'<div class="dim">No wheel put for this ticker.</div>';
   main.innerHTML='<div class="grid">'
    +box(esc(d.ticker)+(d.on_watchlist?'':' (not on watchlist)'),'<div id="layers"></div><div id="chart"></div>','wide')
    +box('SCORES',table(['Screen','Score','Price'],Object.entries(s).map(([k,r])=>[names[k],r?r.score:'—',r?usd(r.price,2):'—']),'')
      +`<p>Next earnings: ${esc(d.earnings_date||'—')}<br>`+(d.flow?`Option volume ${esc(d.flow.session)}: ${n(d.flow.calls,0)} calls, ${n(d.flow.puts,0)} puts`:'No option volume data')+'</p>')
    +box('TRADE SIZE',size)
-   +box('PUT CHAIN',table(['Strike','Expiry','Bid','Ask','IV','OI'],d.puts.map(p=>[p.strike,esc(p.expiry),n(p.bid),n(p.ask),n(p.iv,0)+'%',n(p.oi,0)]),'No chain available.'))
-   +box('YOUR POSITIONS',positionTable(d.positions),'wide')+'</div>';
+   +box('PUT CHAIN',table(['Strike','Expiry','Bid','Ask','IV','OI'],d.puts.map(p=>[p.strike,esc(p.expiry),n(p.bid),n(p.ask),n(p.iv,0)+'%',n(p.oi,0)]),'No chain available.'))+'</div>';
   taState=null;
   if(window.LightweightCharts&&d.chart){
     const cd=d.chart, chart=LightweightCharts.createChart($('chart'),{autoSize:true,layout:{background:{color:'#0b0f17'},textColor:'#8b98ad'},grid:{vertLines:{color:'#172033'},horzLines:{color:'#172033'}}});
@@ -147,4 +147,5 @@ TABS.forEach(([id,label])=>{const b=document.createElement('button');b.className
 $('search').onchange=$('search').onkeydown=e=>{if(e.type==='keydown'&&e.key!=='Enter')return;const v=e.target.value.trim().toUpperCase();if(v){e.target.value='';location.hash='ticker/'+v}};
 $('refresh').onclick=async()=>{await api('/refresh',{});wasRunning=true;poll()};
 onhashchange=draw; poll().then(draw); setInterval(poll,2000);
+setInterval(()=>{if(document.hidden) return; const [tab]=route(); if(tab==='breaking') draw(); if(tab==='command') breakingPanel()},300000);
 </script></body></html>

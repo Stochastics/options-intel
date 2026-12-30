@@ -1,6 +1,5 @@
 """Data layer for the Strike Desk: reads scanner output and the cache."""
 
-import csv
 import json
 import math
 import re
@@ -17,15 +16,10 @@ from scanner_v3_ui import BUCKETS
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "data" / "terminal"
 HISTORY = OUT / "history"
-POSITIONS = OUT / "positions.json"
 WATCHLIST = ROOT / "watchlist.yaml"
-TRADE_LOG = ROOT / "positions.csv"
 
 SCREENS = {"wheel": "wheel.html", "long_calls": "long_calls.html",
            "butterflies": "butterflies.html", "straddles": "straddles.html"}
-# type: (chain side, +1 if bought / -1 if sold)
-TYPES = {"short_put": ("puts", -1), "short_call": ("calls", -1),
-         "long_put": ("puts", 1), "long_call": ("calls", 1)}
 TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,6}$")
 
 
@@ -107,119 +101,6 @@ def changes():
     return {"since": files[-2].stem, "items": items[:30]}
 
 
-# ── POSITIONS ──────────────────────────────────────────────────────────────
-
-def read_positions():
-    return json.loads(POSITIONS.read_text()) if POSITIONS.exists() else []
-
-
-def write_positions(items):
-    OUT.mkdir(parents=True, exist_ok=True)
-    temp = POSITIONS.with_suffix(".tmp")
-    temp.write_text(json.dumps(items, indent=2))
-    temp.replace(POSITIONS)
-
-
-def add_position(body):
-    ticker = str(body.get("ticker", "")).strip().upper()
-    kind = body.get("type")
-    strike, price, qty = num(body.get("strike")), num(body.get("price")), num(body.get("qty"))
-    expiry = date.fromisoformat(str(body.get("expiry", ""))).isoformat()
-    if not TICKER_RE.match(ticker) or kind not in TYPES:
-        raise ValueError("Check the ticker and trade type.")
-    if not (strike and strike > 0 and price is not None and price >= 0
-            and qty and qty > 0 and qty == int(qty)):
-        raise ValueError("Strike, price and contracts must be positive numbers.")
-    items = read_positions()
-    items.append({"id": max((p["id"] for p in items), default=0) + 1, "ticker": ticker,
-                  "type": kind, "strike": strike, "expiry": expiry, "qty": int(qty), "price": price})
-    write_positions(items)
-
-
-def delete_position(ident):
-    write_positions([p for p in read_positions() if p["id"] != ident])
-
-
-def quote(chain_data, expiry, side, strike):
-    """(price, quoted) for one contract; quoted is False for a last-trade fallback."""
-    frame = ((chain_data or {}).get("chains", {}).get(expiry) or {}).get(side)
-    if frame is None:
-        return None, False
-    match = frame[(frame["strike"] - strike).abs() < 0.001]
-    if match.empty:
-        return None, False
-    row = match.iloc[0]
-    bid, ask = num(row.get("bid")), num(row.get("ask"))
-    if bid and ask:
-        return (bid + ask) / 2, True
-    return num(row.get("lastPrice")), False
-
-
-def mark(position, chain_data, earnings_date, today=None):
-    today = today or date.today()
-    side, sign = TYPES[position["type"]]
-    strike, expiry = position["strike"], position["expiry"]
-    spot = num((chain_data or {}).get("spot"))
-    price, quoted = quote(chain_data, expiry, side, strike)
-    dte = (date.fromisoformat(expiry) - today).days
-    out = {**position, "spot": spot, "mark": price, "quoted": quoted, "dte": dte,
-           "pnl": None, "captured": None, "cushion": None, "flags": []}
-    if price is not None:
-        out["pnl"] = round((price - position["price"]) * sign * 100 * position["qty"], 2)
-        if sign < 0 and position["price"] > 0:
-            out["captured"] = round((position["price"] - price) / position["price"] * 100, 1)
-    if spot:
-        # Positive means out of the money by that percent.
-        out["cushion"] = round((spot - strike if side == "puts" else strike - spot) / spot * 100, 1)
-    if dte < 0:
-        out["flags"].append("Expired: record the result and remove it")
-        return out
-    if sign < 0:
-        if out["cushion"] is not None and out["cushion"] < 0:
-            out["flags"].append("In the money")
-        elif out["cushion"] is not None and out["cushion"] < 3:
-            out["flags"].append("Within 3% of strike")
-        if out["captured"] is not None and out["captured"] >= 50:
-            out["flags"].append(f"{out['captured']:.0f}% of premium captured")
-    if dte <= 21:
-        out["flags"].append(f"{dte} days to expiry")
-    if earnings_date and today.isoformat() <= earnings_date <= expiry:
-        out["flags"].append(f"Earnings {earnings_date} before expiry")
-    return out
-
-
-def positions():
-    cache = latest_cache_dir()
-    out = []
-    for p in read_positions():
-        chain_data = load_options(cache, p["ticker"]) if cache else None
-        earnings = load_earnings(cache, p["ticker"])[1] if cache else None
-        out.append(mark(p, chain_data, earnings))
-    return out
-
-
-def trade_log():
-    """Summary of closed trades in positions.csv."""
-    if not TRADE_LOG.exists():
-        return None
-    with open(TRADE_LOG, newline="") as handle:
-        trades = [(r, num(r.get("P/L"))) for r in csv.DictReader(handle)]
-    trades = [(r, p) for r, p in trades if p is not None and r.get("Closed")]
-    if not trades:
-        return None
-    wins = [p for _, p in trades if p > 0]
-    losses = [p for _, p in trades if p <= 0]
-    return {
-        "trades": len(trades), "total": sum(wins) + sum(losses),
-        "win_rate": len(wins) / len(trades) * 100,
-        "avg_win": sum(wins) / len(wins) if wins else None,
-        "avg_loss": sum(losses) / len(losses) if losses else None,
-        "profit_factor": sum(wins) / -sum(losses) if sum(losses) < 0 else None,
-        "recent": [{"symbol": r["Symbol"], "type": r["Type"], "closed": r["Closed"], "pnl": p}
-                   for r, p in trades[::-1][:10]],
-    }
-
-
 # ── WATCHLIST ──────────────────────────────────────────────────────────────
 
 ENTRY_RE = re.compile(r"^(\s*)-\s*ticker:\s*['\"]?([A-Za-z0-9.\-]+)['\"]?\s*(#.*)?$")
@@ -291,10 +172,7 @@ def edit_watchlist(action, ticker, bucket="medium_risk", sector=""):
 def overview():
     cache = latest_cache_dir()
     meta = (load_meta(cache) or {}) if cache else {}
-    open_positions = positions()
-    alerts = [{"level": "bad", "ticker": p["ticker"],
-               "text": f"{p['type'].replace('_', ' ')} {p['strike']:g}: {flag}"}
-              for p in open_positions for flag in p["flags"]]
+    alerts = []
     pulled = meta.get("pulled_at")
     if pulled and pulled[:10] < date.today().isoformat():
         alerts.insert(0, {"level": "bad", "ticker": None,
@@ -338,17 +216,4 @@ def ticker_view(ticker):
             flow = {**total, "session": session.date().isoformat()}
     earnings = load_earnings(cache, ticker) if cache else (None, None)
     return clean({"ticker": ticker, "screens": found, "chart": chart, "puts": puts,
-                  "flow": flow, "earnings_date": earnings[1], "on_watchlist": ticker in watchlist(),
-                  "positions": [p for p in positions() if p["ticker"] == ticker]})
-
-
-def portfolio():
-    open_positions = positions()
-    sectors = {t: r.get("sector") or "Other" for t, r in rows("wheel").items()}
-    exposure = {}
-    for p in open_positions:
-        if p["type"] == "short_put" and p["dte"] >= 0:
-            key = (p["ticker"], sectors.get(p["ticker"], "Other"))
-            exposure[key] = exposure.get(key, 0) + p["strike"] * 100 * p["qty"]
-    return clean({"open": open_positions, "log": trade_log(),
-                  "exposure": [{"ticker": t, "sector": s, "cash": c} for (t, s), c in exposure.items()]})
+                  "flow": flow, "earnings_date": earnings[1], "on_watchlist": ticker in watchlist()})

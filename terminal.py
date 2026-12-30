@@ -1,4 +1,4 @@
-"""Strike Desk: one local app for the briefing, scanners and positions.
+"""Strike Desk: one local app for the briefing and scanners.
 
     python3 terminal.py            # http://127.0.0.1:8765
 
@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 import terminal_data as td
 from cache_utils import latest_cache_dir, load_meta
 from terminal_data import OUT, ROOT
+from wild import wild
 PORT = 8765
 WATCHLIST = "watchlist.yaml"
 
@@ -108,12 +109,12 @@ class Handler(SimpleHTTPRequestHandler):
         url = urlsplit(self.path)
         if url.path == "/":
             return self.send((ROOT / "terminal_ui.html").read_text(), "text/html; charset=utf-8")
-        if url.path == "/chart_ta.js":
-            return self.send((ROOT / "chart_ta.js").read_text(), "text/javascript; charset=utf-8")
+        if url.path in ("/chart_ta.js", "/synth.js"):
+            return self.send((ROOT / url.path[1:]).read_text(), "text/javascript; charset=utf-8")
         routes = {
             "/status": status,
             "/api/overview": td.overview,
-            "/api/positions": td.portfolio,
+            "/api/wild": lambda: td.clean(wild(td.watchlist())),
             "/api/watchlist": lambda: {"tickers": td.watchlist_buckets(), "buckets": {k: v[0] for k, v in td.BUCKETS.items()}},
             "/api/ticker": lambda: td.ticker_view(parse_qs(url.query).get("s", [""])[0]),
         }
@@ -130,8 +131,6 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_error(403)
         routes = {
             "/refresh": lambda body: start_refresh(),
-            "/api/positions": td.add_position,
-            "/api/positions/delete": lambda body: td.delete_position(body["id"]),
             "/api/watchlist": lambda body: td.edit_watchlist(
                 body["action"], body["ticker"], body.get("bucket", "medium_risk"), body.get("sector", "")),
         }
